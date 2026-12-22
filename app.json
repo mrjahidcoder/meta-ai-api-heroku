@@ -1,6 +1,6 @@
 {
   "name": "Meta AI API Server (Heroku)",
-  "description": "Ultra-low-RAM Heroku async REST API for Meta AI with built-in Live Browser Login (no VNC RAM overhead, no Cookie-Editor required), automatic PostgreSQL session sync, O(1) long-context DOM reading, RAM watchdog, image generation (JPEG/WebP), and drop-in WhatsApp AI Agent compatibility.",
+  "description": "Heroku-ready async REST API & single-worker Playwright server for Meta AI with Cookie-Editor JSON array support, multi-conversation switching, image forwarding, runtime cookie updates (PostgreSQL-backed), and drop-in compatibility with whatsapp-ai-agent-heroku.",
   "keywords": [
     "meta-ai",
     "metaai",
@@ -41,16 +41,6 @@
     "META_AI_TIMEOUT_SECONDS": {
       "description": "Default max seconds per Meta AI generation job (30-600).",
       "value": "120",
-      "required": false
-    },
-    "MEMORY_LIMIT_MB": {
-      "description": "Auto RAM watchdog limit in MB (420 recommended for 512 MB Basic dynos; flushes cookies to Postgres and cleanly recycles Chromium before OOM; 0 to disable).",
-      "value": "420",
-      "required": false
-    },
-    "CHROME_JS_MAX_MB": {
-      "description": "Chromium V8 JS heap cap in MB (256 recommended for 512 MB Basic dynos).",
-      "value": "256",
       "required": false
     },
     "DATA_DIR": {

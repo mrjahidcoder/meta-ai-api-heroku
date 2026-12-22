@@ -23,8 +23,6 @@ from metaai_api.storage import CookieStore, _normalize_pg_dsn
 from metaai_api.utils import (
     conversation_url,
     extract_conversation_id,
-    filter_meta_browser_cookies,
-    is_allowed_login_url,
     is_allowed_meta_media_url,
     mask_secret,
     normalize_mode,
@@ -65,51 +63,6 @@ class FakeMetaAIClient:
         self.fail_auth = False
         self.return_images: List[str] = []
         self._turn = 0
-        self.login_logged_in = False
-        self.login_actions: List[Dict[str, Any]] = []
-        self.exported_cookies: List[Dict[str, Any]] = []
-        self.exported_origins: List[Dict[str, Any]] = []
-
-    def is_alive(self) -> bool:
-        return not self.closed
-
-    def export_session_state(self):
-        return list(self.exported_cookies), list(self.exported_origins)
-
-    def login_inspect(self) -> Dict[str, Any]:
-        return {
-            "url": "https://www.meta.ai/",
-            "title": "Meta AI",
-            "viewport": {"width": 1024, "height": 680},
-            "page_count": 1,
-            "has_auth_cookies": self.login_logged_in,
-            "logged_in_composer": self.login_logged_in,
-            "logged_in": self.login_logged_in,
-            "cookie_count": len(self.exported_cookies),
-            "has_region_block": False,
-        }
-
-    def login_capture_frame(self, quality: int = 68) -> Dict[str, Any]:
-        info = self.login_inspect()
-        info["jpeg"] = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 16
-        return info
-
-    def login_action(self, action: Dict[str, Any]) -> Dict[str, Any]:
-        self.login_actions.append(dict(action))
-        if action.get("type") == "key" and action.get("key") == "Enter":
-            self.login_logged_in = True
-            self.exported_cookies = [
-                {"domain": ".meta.ai", "name": "datr", "value": "login_datr_7777", "path": "/", "httpOnly": True, "secure": True, "sameSite": "Lax"},
-                {"domain": ".meta.ai", "name": "ecto_1_sess", "value": "login_ecto_8888", "path": "/", "httpOnly": True, "secure": True, "sameSite": "Lax"},
-                {"domain": ".facebook.com", "name": "datr", "value": "fb_other_datr_0000", "path": "/", "httpOnly": True, "secure": True, "sameSite": "Lax"},
-            ]
-            self.exported_origins = [
-                {"origin": "https://www.meta.ai", "localStorage": [{"name": "theme", "value": "dark"}]}
-            ]
-        return self.login_inspect()
-
-    def finalize_login_page(self) -> None:
-        pass
 
     def capture_debug_state(self, *, take_screenshot: bool = False) -> Dict[str, Any]:
         return {
@@ -247,28 +200,6 @@ class UtilsTests(unittest.TestCase):
         self.assertFalse(is_allowed_meta_media_url("http://scontent.xx.fbcdn.net/v/img.jpg"))
         self.assertFalse(is_allowed_meta_media_url("https://169.254.169.254/latest/meta-data"))
         self.assertFalse(is_allowed_meta_media_url("https://evil.com/fbcdn.net/img.jpg"))
-
-    def test_filter_meta_browser_cookies_prioritizes_meta_ai_and_ssrf_login_urls(self):
-        raw = [
-            {"domain": ".meta.ai", "name": "datr", "value": "META_DATR", "path": "/", "httpOnly": True, "secure": True},
-            {"domain": ".facebook.com", "name": "datr", "value": "FB_DATR", "path": "/", "httpOnly": True, "secure": True},
-            {"domain": ".meta.ai", "name": "ecto_1_sess", "value": "META_ECTO", "path": "/", "httpOnly": True, "secure": True},
-            {"domain": ".instagram.com", "name": "ig_did", "value": "IG_123", "path": "/", "httpOnly": True, "secure": True},
-            {"domain": ".evil-tracker.example", "name": "sid", "value": "TRACK", "path": "/", "httpOnly": False, "secure": True},
-        ]
-        cmap, recs = filter_meta_browser_cookies(raw)
-        self.assertEqual(cmap["datr"], "META_DATR")
-        self.assertEqual(cmap["ecto_1_sess"], "META_ECTO")
-        self.assertEqual(cmap["ig_did"], "IG_123")
-        self.assertNotIn("sid", cmap)
-        self.assertEqual(len(recs), 4)
-
-        self.assertTrue(is_allowed_login_url("https://www.meta.ai/"))
-        self.assertTrue(is_allowed_login_url("https://auth.meta.com/login"))
-        self.assertTrue(is_allowed_login_url("https://www.facebook.com/login"))
-        self.assertFalse(is_allowed_login_url("http://www.meta.ai/"))
-        self.assertFalse(is_allowed_login_url("https://169.254.169.254/latest"))
-        self.assertFalse(is_allowed_login_url("https://evil.example/meta.ai"))
 
     def test_cookie_editor_json_array_normalization_for_playwright(self):
         sample_export = [
@@ -456,40 +387,6 @@ class CookieStoreTests(unittest.TestCase):
                 self.assertEqual(store_reloaded.get_active()["cookies"]["ecto_1_sess"], "pg_ecto_5678")
                 self.assertEqual(store_reloaded.get_public_status()["storage_backend"], "postgres")
 
-    def test_save_browser_session_with_origins_and_change_detection(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_pg = FakePgKv()
-            store = CookieStore(env={}, data_dir=tmp, pg_kv=fake_pg)
-            # Logged-out cookies without ecto_1_sess must NOT save
-            saved_bad, _ = store.save_browser_session(
-                [{"domain": ".meta.ai", "name": "datr", "value": "only_d"}],
-                only_if_changed=True,
-            )
-            self.assertFalse(saved_bad)
-            self.assertFalse(store.is_configured())
-
-            live_cookies = [
-                {"domain": ".meta.ai", "name": "datr", "value": "live_d_1", "path": "/", "httpOnly": True, "secure": True},
-                {"domain": ".meta.ai", "name": "ecto_1_sess", "value": "live_e_1", "path": "/", "httpOnly": True, "secure": True},
-            ]
-            origins = [{"origin": "https://www.meta.ai", "localStorage": [{"name": "k1", "value": "v1"}]}]
-            saved1, st1 = store.save_browser_session(live_cookies, origins=origins, source="login", only_if_changed=True)
-            self.assertTrue(saved1)
-            self.assertEqual(st1["source"], "login")
-
-            # Identical call with only_if_changed=True skips redundant DB write
-            saved_dup, _ = store.save_browser_session(live_cookies, origins=origins, source="login", only_if_changed=True)
-            self.assertFalse(saved_dup)
-
-            # Reloading from Postgres restores origins too
-            with tempfile.TemporaryDirectory() as tmp2:
-                store2 = CookieStore(env={}, data_dir=tmp2, pg_kv=fake_pg)
-                act = store2.get_active()
-                self.assertEqual(act["source"], "login")
-                self.assertEqual(act["cookies"]["ecto_1_sess"], "live_e_1")
-                self.assertEqual(len(act["origins"]), 1)
-                self.assertEqual(act["origins"][0]["origin"], "https://www.meta.ai")
-
 
 class PlaywrightBackendBugFixTests(unittest.TestCase):
     def test_turn2_ignores_stale_turn1_reply_and_waits_for_streaming_finish(self):
@@ -668,7 +565,6 @@ class PlaywrightBackendBugFixTests(unittest.TestCase):
         self.assertFalse(snap["isGenerating"])
         self.assertEqual(snap["lastText"], "Hello! How can I help you today?")
         self.assertEqual(snap["lastMediaUrls"], ["https://scontent.xx.fbcdn.net/v/t39.105495-1/cat_generated.webp"])
-        self.assertEqual(snap["mainText"], "")  # O(1) DOM optimization skips full-feed cloneNode when assistant-message exists
         self.assertTrue(snap_loading["hasPendingImage"])
 
     def test_convert_image_format_passthrough_and_jpeg_conversion(self):
@@ -782,39 +678,6 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(len(created_clients), 2)
                 self.assertTrue(created_clients[0].closed)
                 self.assertEqual(created_clients[1].cookies["datr"], "d2_updated")
-            finally:
-                worker.shutdown()
-
-    def test_ram_watchdog_flushes_rotated_cookies_and_recycles_browser(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_pg = FakePgKv()
-            store = CookieStore(env={}, data_dir=tmp, pg_kv=fake_pg)
-            store.update(datr="old_d_1111", ecto_1_sess="old_e_2222")
-            created: List[FakeMetaAIClient] = []
-
-            def factory(cookies, token):
-                c = FakeMetaAIClient(cookies, token, delay=0.02)
-                c.exported_cookies = [
-                    {"domain": ".meta.ai", "name": "datr", "value": "old_d_1111", "path": "/", "httpOnly": True, "secure": True},
-                    {"domain": ".meta.ai", "name": "ecto_1_sess", "value": "rotated_e_9999", "path": "/", "httpOnly": True, "secure": True},
-                ]
-                created.append(c)
-                return c
-
-            worker = BrowserWorker(store, memory_limit_mb=400, client_factory=factory)
-            worker.start()
-            try:
-                with mock.patch("metaai_api.worker.get_process_memory_mb", return_value=450):
-                    j1 = worker.submit_job("chat", {"prompt": "Long context turn", "new_chat": True})
-                    worker.wait_for_job(j1, timeout=10)
-                    self.assertEqual(j1.status, "done")
-                    # Watchdog flushed rotated cookie to Postgres AND recycled browser cleanly
-                    self.assertTrue(created[0].closed)
-                    self.assertEqual(store.get_active()["cookies"]["ecto_1_sess"], "rotated_e_9999")
-                    h = worker.get_health()
-                    self.assertEqual(h["recycle_count"], 1)
-                    self.assertEqual(h["memory_mb"], 450)
-                    self.assertEqual(h["memory_limit_mb"], 400)
             finally:
                 worker.shutdown()
 
@@ -1045,48 +908,6 @@ class FastAPIServerTests(unittest.TestCase):
                     r_del = tc.delete("/cookies", headers=auth_x)
                     self.assertEqual(r_del.status_code, 200)
                     self.assertFalse(r_del.json()["configured"])
-
-                    # 10. Built-in Live Browser Login flow (no Cookie-Editor needed!)
-                    r_ls = tc.post("/api/login/start", headers=auth_x, json={"force": False})
-                    self.assertEqual(r_ls.status_code, 200)
-                    self.assertTrue(r_ls.json()["active"])
-                    self.assertFalse(r_ls.json()["logged_in"])
-
-                    # While Live Login is open, chat requests return 409 so they don't interrupt login
-                    r_busy = tc.post("/api/chat/start", headers=auth_x, json={"prompt": "wait", "new_chat": True})
-                    self.assertEqual(r_busy.status_code, 409)
-
-                    # Pull live JPEG frame
-                    r_fr = tc.get("/api/login/frame?q=70", headers=auth_x)
-                    self.assertEqual(r_fr.status_code, 200)
-                    self.assertEqual(r_fr.headers["content-type"], "image/jpeg")
-                    self.assertEqual(r_fr.headers["x-login-logged-in"], "0")
-
-                    # Click + Type + Press Enter -> mock logs in & auto-saves to Postgres!
-                    self.assertEqual(
-                        tc.post("/api/login/action", headers=auth_x, json={"type": "click", "x": 500, "y": 300}).status_code,
-                        200,
-                    )
-                    self.assertEqual(
-                        tc.post("/api/login/action", headers=auth_x, json={"type": "type", "text": "user@example.com"}).status_code,
-                        200,
-                    )
-                    r_enter = tc.post("/api/login/action", headers=auth_x, json={"type": "key", "key": "Enter"})
-                    self.assertEqual(r_enter.status_code, 200)
-                    self.assertTrue(r_enter.json()["logged_in"])
-                    self.assertTrue(r_enter.json()["saved"])
-
-                    # Stop Live Login -> session stays saved & ready for chats immediately!
-                    r_stop = tc.post("/api/login/stop", headers=auth_x)
-                    self.assertEqual(r_stop.status_code, 200)
-                    self.assertFalse(r_stop.json()["active"])
-                    self.assertTrue(r_stop.json()["saved"])
-                    self.assertEqual(store.get_active()["source"], "login")
-                    self.assertEqual(store.get_active()["cookies"]["datr"], "login_datr_7777")
-                    self.assertEqual(store.get_active()["cookies"]["ecto_1_sess"], "login_ecto_8888")
-
-                    r_after_login = tc.post("/api/chat/start", headers=auth_x, json={"prompt": "After live login", "new_chat": True})
-                    self.assertEqual(r_after_login.status_code, 200)
 
 
 if __name__ == "__main__":

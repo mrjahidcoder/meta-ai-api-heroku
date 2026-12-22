@@ -44,14 +44,6 @@ ALLOWED_COOKIE_DOMAIN_SUFFIXES = (
     "facebook.com",
     ".meta.com",
     "meta.com",
-    ".instagram.com",
-    "instagram.com",
-)
-ALLOWED_LOGIN_HOST_SUFFIXES = (
-    "meta.ai",
-    "meta.com",
-    "facebook.com",
-    "instagram.com",
 )
 
 CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
@@ -73,75 +65,14 @@ def _is_safe_cookie_value(value: str) -> bool:
     return bool(value and len(value) <= 4096 and not any(ch in value for ch in ("\r", "\n")))
 
 
-def is_allowed_cookie_domain(raw: Optional[str]) -> bool:
-    """Return True if cookie domain belongs to Meta AI / Meta / Facebook / Instagram."""
-    if not isinstance(raw, str) or not raw.strip():
-        return False
-    dom = raw.strip().lower()
-    if any(ch in dom for ch in ("/", " ", "\r", "\n", ":")):
-        return False
-    bare = dom.lstrip(".")
-    return any(bare == s.lstrip(".") or bare.endswith("." + s.lstrip(".")) for s in ALLOWED_COOKIE_DOMAIN_SUFFIXES)
-
-
-def is_allowed_login_url(url: Optional[str]) -> bool:
-    """SSRF-safe check for URLs allowed inside the interactive login browser."""
-    if not isinstance(url, str) or not url.strip():
-        return False
-    try:
-        parsed = urlparse(url.strip())
-    except ValueError:
-        return False
-    if parsed.scheme != "https" or not parsed.hostname:
-        return False
-    host = parsed.hostname.lower()
-    return any(host == s or host.endswith("." + s) for s in ALLOWED_LOGIN_HOST_SUFFIXES)
-
-
-def is_meta_ai_domain(raw: Optional[str]) -> bool:
-    if not isinstance(raw, str):
-        return False
-    bare = raw.strip().lower().lstrip(".")
-    return bare == "meta.ai" or bare.endswith(".meta.ai")
-
-
-def filter_meta_browser_cookies(raw_cookies: Any) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
-    """Filter live browser context.cookies() strictly to Meta/Facebook/Instagram domains.
-
-    Always prioritizes .meta.ai cookie values in the flat {name: value} map so Facebook's
-    'datr' never shadows Meta AI's 'datr'.
-    """
-    if not isinstance(raw_cookies, list):
-        return {}, []
-    records_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for item in raw_cookies:
-        if not isinstance(item, Mapping):
-            continue
-        if not is_allowed_cookie_domain(item.get("domain")):
-            continue
-        rec = normalize_playwright_cookie(item)
-        if rec:
-            records_by_key[(rec["domain"], rec["name"])] = rec
-
-    records = list(records_by_key.values())
-    cookies_map: Dict[str, str] = {}
-    # Non-meta.ai first, then meta.ai overwrites so .meta.ai values always win
-    for rec in records:
-        if not is_meta_ai_domain(rec.get("domain")):
-            cookies_map[rec["name"]] = rec["value"]
-    for rec in records:
-        if is_meta_ai_domain(rec.get("domain")):
-            cookies_map[rec["name"]] = rec["value"]
-    return cookies_map, records
-
-
 def _normalize_cookie_domain(raw: Optional[str]) -> str:
     if not isinstance(raw, str) or not raw.strip():
         return ".meta.ai"
     dom = raw.strip().lower()
     if any(ch in dom for ch in ("/", " ", "\r", "\n", ":")):
         return ".meta.ai"
-    if is_allowed_cookie_domain(dom):
+    bare = dom.lstrip(".")
+    if any(bare == s.lstrip(".") or bare.endswith("." + s.lstrip(".")) for s in ALLOWED_COOKIE_DOMAIN_SUFFIXES):
         return dom
     return ".meta.ai"
 
@@ -242,19 +173,13 @@ def parse_cookie_records(raw: Any) -> Tuple[Dict[str, str], List[Dict[str, Any]]
     # Direct Python list of Cookie-Editor objects
     if isinstance(raw, list):
         records_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        cookies_map: Dict[str, str] = {}
         for item in raw:
             rec = normalize_playwright_cookie(item)
             if rec:
                 records_by_key[(rec["domain"], rec["name"])] = rec
-        records = list(records_by_key.values())
-        cookies_map: Dict[str, str] = {}
-        for rec in records:
-            if not is_meta_ai_domain(rec.get("domain")):
                 cookies_map[rec["name"]] = rec["value"]
-        for rec in records:
-            if is_meta_ai_domain(rec.get("domain")):
-                cookies_map[rec["name"]] = rec["value"]
-        return cookies_map, records
+        return cookies_map, list(records_by_key.values())
 
     # Direct Python dict (either {name: value} OR single cookie object with "name"+"value")
     if isinstance(raw, Mapping):

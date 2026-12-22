@@ -12,7 +12,6 @@ DOM selectors:
 """
 from __future__ import annotations
 
-import os
 import re
 import threading
 import time
@@ -30,10 +29,7 @@ from .utils import (
     build_default_cookie_records,
     conversation_url,
     extract_conversation_id,
-    filter_meta_browser_cookies,
-    is_allowed_login_url,
     is_media_url,
-    is_meta_ai_domain,
     logger,
     normalize_playwright_cookie,
     parse_cookie_records,
@@ -80,20 +76,14 @@ NEW_CHAT_SELECTORS = (
 
 SNAPSHOT_JS = r"""
 () => {
-    const MEDIA_SEL =
-        'img[src*="fbcdn"], img[src*="scontent"], img[src*="metaaiusercontent"], ' +
-        'video[src*="fbcdn"], video[src*="scontent"], ' +
-        'source[src*="fbcdn"], source[src*="scontent"], ' +
-        'a[href*="fbcdn"], a[href*="scontent"], a[href*="metaaiusercontent"]';
-
     const collectUrls = (root, requireLarge) => {
         const out = [];
         const seen = new Set();
         if (!root) return out;
-        for (const el of root.querySelectorAll(MEDIA_SEL)) {
+        for (const el of root.querySelectorAll('img[src], video[src], source[src], a[href]')) {
             if (el.closest('nav, [data-slot="sidebar"]')) continue;
             const src = el.getAttribute('src') || el.getAttribute('href') || '';
-            if (!src) continue;
+            if (!src || !(src.includes('fbcdn') || src.includes('scontent') || src.includes('metaaiusercontent'))) continue;
             if (requireLarge && el.tagName === 'IMG') {
                 const w = el.naturalWidth || el.clientWidth || 0;
                 const h = el.naturalHeight || el.clientHeight || 0;
@@ -204,18 +194,15 @@ SNAPSHOT_JS = r"""
         )
     );
 
-    // O(1) optimization: ONLY clone the full conversation feed as a fallback when no
-    // explicit assistant-message nodes exist (avoids memory/CPU spikes on long 1M-context threads).
+    // Fallback main-pane text diff if Meta AI ever renames assistant attributes
     let mainText = '';
-    if (msgs.length === 0) {
-        const mainRoot = document.querySelector('[role="feed"][aria-label="Conversation messages"], main, [role="main"]') || document.body;
-        if (mainRoot) {
-            const clone = mainRoot.cloneNode(true);
-            for (const rm of clone.querySelectorAll('nav, [data-slot="sidebar"], [data-slot="composer-input"], [data-slot="logged-out-composer-input"], [data-slot="logged-out-composer-controls"], [data-message-role="user"], textarea, input, script, style, svg')) {
-                rm.remove();
-            }
-            mainText = (clone.innerText || clone.textContent || '').trim();
+    const mainRoot = document.querySelector('[role="feed"][aria-label="Conversation messages"], main, [role="main"]') || document.body;
+    if (mainRoot) {
+        const clone = mainRoot.cloneNode(true);
+        for (const rm of clone.querySelectorAll('nav, [data-slot="sidebar"], [data-slot="composer-input"], [data-slot="logged-out-composer-input"], [data-slot="logged-out-composer-controls"], [data-message-role="user"], textarea, input, script, style, svg')) {
+            rm.remove();
         }
+        mainText = (clone.innerText || clone.textContent || '').trim();
     }
 
     const feed = document.querySelector('div[role="feed"][aria-label="Conversation messages"]');
@@ -336,28 +323,16 @@ def _extract_fallback_diff(prev_main: str, curr_main: str, prompt: str) -> str:
     return "\n".join(filtered).strip()
 
 
-ALLOWED_LOGIN_KEYS = frozenset({
-    "Enter", "Backspace", "Tab", "Shift+Tab", "Escape", "Delete", "Space",
-    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
-    "Home", "End", "PageUp", "PageDown",
-    "Control+a", "Control+c", "Control+v", "Control+x",
-})
-
-VIEWPORT_WIDTH = 1024
-VIEWPORT_HEIGHT = 680
-
-
 class PlaywrightBackend:
     """Browser automation backend using Playwright (pure Python)."""
 
     def __init__(
         self,
-        cookies: Any = None,
+        cookies: Any,
         headed: bool = False,
         session_name: str = "metaai",
         user_agent: str = DEFAULT_UA,
         cookie_records: Optional[List[Dict[str, Any]]] = None,
-        origins: Optional[List[Dict[str, Any]]] = None,
     ):
         parsed_map, parsed_records = parse_cookie_records(cookies)
         self.cookies = parsed_map
@@ -366,7 +341,6 @@ class PlaywrightBackend:
             self.cookie_records = clean_recs or parsed_records or build_default_cookie_records(self.cookies)
         else:
             self.cookie_records = parsed_records or build_default_cookie_records(self.cookies)
-        self.origins: List[Dict[str, Any]] = list(origins) if isinstance(origins, list) else []
         self.headed = headed
         self.session_name = session_name
         self.user_agent = user_agent
@@ -440,23 +414,13 @@ class PlaywrightBackend:
                 info["screenshot_error"] = str(exc)
         return info
 
-    def setup(
-        self,
-        on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None,
-        *,
-        allow_logged_out: bool = False,
-    ) -> None:
-        """Start low-RAM Chromium, restore saved cookies/localStorage, and load https://www.meta.ai/."""
+    def setup(self, on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None) -> None:
+        """Start Chromium, inject cookies, and load https://www.meta.ai/."""
         self._check_installed()
         self.close()
 
         if on_progress:
             on_progress("launching_chromium", None)
-
-        try:
-            js_max_mb = max(128, min(1024, int(os.getenv("CHROME_JS_MAX_MB", "256") or "256")))
-        except ValueError:
-            js_max_mb = 256
 
         self._playwright = sync_playwright().start()
         self._browser = self._playwright.chromium.launch(
@@ -470,35 +434,21 @@ class PlaywrightBackend:
                 "--disable-background-networking",
                 "--disable-default-apps",
                 "--disable-sync",
-                "--disable-component-update",
-                "--disable-domain-reliability",
-                "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints",
                 "--disable-blink-features=AutomationControlled",
-                "--disk-cache-size=10485760",
                 "--mute-audio",
                 "--no-first-run",
                 "--renderer-process-limit=1",
-                f"--js-flags=--max-old-space-size={js_max_mb}",
+                "--js-flags=--max-old-space-size=256",
             ],
         )
 
-        cookie_list = self.build_playwright_cookies()
-        context_kwargs: Dict[str, Any] = {
-            "user_agent": self.user_agent,
-            "viewport": {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
-        }
-        if self.origins:
-            context_kwargs["storage_state"] = {
-                "cookies": cookie_list,
-                "origins": self.origins,
-            }
-
-        self._context = self._browser.new_context(**context_kwargs)
-        self._context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+        self._context = self._browser.new_context(
+            user_agent=self.user_agent,
+            viewport={"width": 1280, "height": 720},
         )
 
-        if cookie_list and not self.origins:
+        cookie_list = self.build_playwright_cookies()
+        if cookie_list:
             self._context.add_cookies(cookie_list)
 
         if on_progress:
@@ -506,15 +456,6 @@ class PlaywrightBackend:
 
         self._page = self._context.new_page()
         self._page.goto("https://www.meta.ai/", wait_until="domcontentloaded", timeout=45000)
-        if allow_logged_out:
-            time.sleep(1.5)
-            self._dismiss_overlays()
-            self._ready = True
-            self._current_mode = None
-            self._just_opened_home = True
-            logger.info("Playwright interactive login browser ready")
-            return
-
         self._wait_for_composer(timeout_ms=12000)
         self._dismiss_overlays()
 
@@ -526,184 +467,6 @@ class PlaywrightBackend:
         if on_progress:
             on_progress("browser_ready", self.capture_debug_state(take_screenshot=False))
         logger.info("Playwright backend ready")
-
-    def export_session_state(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """Export live cookies & Meta AI localStorage from the active browser context."""
-        if self._context is None:
-            return [], []
-        try:
-            state = self._context.storage_state()
-            raw_cookies = state.get("cookies") if isinstance(state, dict) else []
-            raw_origins = state.get("origins") if isinstance(state, dict) else []
-            _, filtered_records = filter_meta_browser_cookies(raw_cookies or [])
-            return filtered_records, list(raw_origins or [])
-        except Exception as exc:
-            logger.debug("storage_state export failed (%s); falling back to context.cookies()", exc)
-            try:
-                raw_cookies = self._context.cookies()
-                _, filtered_records = filter_meta_browser_cookies(raw_cookies or [])
-                return filtered_records, []
-            except Exception:
-                return [], []
-
-    def _get_interactive_page(self) -> Optional[Page]:
-        """Return the frontmost live page (follows Facebook/Meta OAuth login popups automatically)."""
-        if self._context is not None:
-            live_pages = [p for p in self._context.pages if not p.is_closed()]
-            if live_pages:
-                return live_pages[-1]
-        if self._page is not None and not self._page.is_closed():
-            return self._page
-        return None
-
-    def _get_meta_ai_page(self) -> Optional[Page]:
-        """Return the main https://www.meta.ai tab if present."""
-        if self._context is not None:
-            live_pages = [p for p in self._context.pages if not p.is_closed()]
-            for p in live_pages:
-                if "meta.ai" in (p.url or "").lower():
-                    return p
-            if live_pages:
-                return live_pages[0]
-        if self._page is not None and not self._page.is_closed():
-            return self._page
-        return None
-
-    def login_inspect(self) -> Dict[str, Any]:
-        """Check whether the interactive browser session is logged into Meta AI."""
-        active_page = self._get_interactive_page()
-        meta_page = self._get_meta_ai_page()
-        live_pages = [p for p in (self._context.pages if self._context else []) if not p.is_closed()]
-
-        cookies_map: Dict[str, str] = {}
-        cookie_records: List[Dict[str, Any]] = []
-        if self._context is not None:
-            try:
-                raw_cookies = self._context.cookies()
-                cookies_map, cookie_records = filter_meta_browser_cookies(raw_cookies)
-            except Exception:
-                pass
-
-        meta_ai_cookies = {
-            r["name"]: r["value"] for r in cookie_records if is_meta_ai_domain(r.get("domain"))
-        }
-        has_auth_cookies = bool(meta_ai_cookies.get("datr") and meta_ai_cookies.get("ecto_1_sess"))
-
-        logged_in_composer = False
-        is_logged_out = True
-        auth_info: Dict[str, Any] = {}
-        if meta_page is not None and "meta.ai" in (meta_page.url or "").lower():
-            try:
-                auth_info = meta_page.evaluate(AUTH_CHECK_JS) or {}
-                logged_in_composer = bool(auth_info.get("loggedInComposer"))
-                is_logged_out = bool(auth_info.get("isLoggedOut"))
-            except Exception:
-                pass
-
-        is_logged_in = bool(has_auth_cookies and (logged_in_composer or (not is_logged_out and len(live_pages) == 1)))
-        return {
-            "url": active_page.url if active_page else "",
-            "title": (active_page.title() if active_page else "") or "",
-            "viewport": {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
-            "page_count": len(live_pages),
-            "has_auth_cookies": has_auth_cookies,
-            "logged_in_composer": logged_in_composer,
-            "logged_in": is_logged_in,
-            "cookie_count": len(cookie_records),
-            "has_region_block": bool(auth_info.get("hasRegionBlock")),
-        }
-
-    def login_capture_frame(self, quality: int = 68) -> Dict[str, Any]:
-        """Capture a live JPEG frame of the active interactive page + auth status."""
-        page = self._get_interactive_page()
-        if page is None:
-            raise ConnectionError("Interactive login browser is not running.")
-        q = max(35, min(90, int(quality or 68)))
-        jpeg = page.screenshot(type="jpeg", quality=q, full_page=False, timeout=10000)
-        info = self.login_inspect()
-        info["jpeg"] = jpeg
-        return info
-
-    def login_action(self, action: Dict[str, Any]) -> Dict[str, Any]:
-        """Dispatch a user click/type/key/scroll/navigation event to the interactive login browser."""
-        page = self._get_interactive_page()
-        if page is None:
-            raise ConnectionError("Interactive login browser is not running.")
-        kind = str(action.get("type") or "").strip().lower()
-
-        if kind == "click":
-            x = max(0.0, min(float(VIEWPORT_WIDTH), float(action.get("x", 0))))
-            y = max(0.0, min(float(VIEWPORT_HEIGHT), float(action.get("y", 0))))
-            button = str(action.get("button") or "left")
-            if button not in ("left", "right", "middle"):
-                button = "left"
-            clicks = max(1, min(3, int(action.get("click_count") or 1)))
-            page.mouse.click(x, y, button=button, click_count=clicks)
-            time.sleep(0.25)
-        elif kind == "type":
-            text = str(action.get("text") or "")
-            if text:
-                page.keyboard.insert_text(text[:500])
-                time.sleep(0.15)
-        elif kind == "key":
-            key = str(action.get("key") or "").strip()
-            if key not in ALLOWED_LOGIN_KEYS:
-                raise ValueError(f"Unsupported key: {key}")
-            page.keyboard.press(key)
-            time.sleep(0.2)
-        elif kind == "scroll":
-            dy = max(-2000, min(2000, int(action.get("delta_y") or 0)))
-            dx = max(-2000, min(2000, int(action.get("delta_x") or 0)))
-            page.mouse.wheel(dx, dy)
-            time.sleep(0.15)
-        elif kind == "nav":
-            nav_act = str(action.get("action") or "").strip().lower()
-            if nav_act == "home":
-                page.goto("https://www.meta.ai/", wait_until="domcontentloaded", timeout=35000)
-                time.sleep(0.6)
-            elif nav_act == "reload":
-                page.reload(wait_until="domcontentloaded", timeout=35000)
-                time.sleep(0.6)
-            elif nav_act == "back":
-                try:
-                    page.go_back(wait_until="domcontentloaded", timeout=15000)
-                except Exception:
-                    pass
-                time.sleep(0.4)
-            elif nav_act == "close_popup":
-                if self._context is not None and len(self._context.pages) > 1:
-                    page.close()
-                    time.sleep(0.3)
-            elif nav_act == "goto":
-                url = str(action.get("url") or "").strip()
-                if not is_allowed_login_url(url):
-                    raise ValueError("URL must be an https:// meta.ai, meta.com, facebook.com, or instagram.com page.")
-                page.goto(url, wait_until="domcontentloaded", timeout=35000)
-                time.sleep(0.6)
-            else:
-                raise ValueError(f"Unknown nav action: {nav_act}")
-        else:
-            raise ValueError(f"Unknown login action type: {kind}")
-
-        return self.login_inspect()
-
-    def finalize_login_page(self) -> None:
-        """Close any extra OAuth popup tabs and ensure self._page points at https://www.meta.ai/."""
-        if self._context is None:
-            return
-        meta_page = self._get_meta_ai_page()
-        for p in list(self._context.pages):
-            if p is not meta_page and not p.is_closed():
-                try:
-                    p.close()
-                except Exception:
-                    pass
-        if meta_page is not None and not meta_page.is_closed():
-            self._page = meta_page
-            if "meta.ai" not in (self._page.url or "").lower():
-                self._page.goto("https://www.meta.ai/", wait_until="domcontentloaded", timeout=35000)
-            self._just_opened_home = not bool(self._get_conversation_id())
-            self._current_mode = None
 
     def _ensure_ready(self, on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None) -> None:
         if not self.is_alive():
