@@ -1,59 +1,132 @@
-# Meta AI Chrome noVNC API — Heroku-Ready Browser Server
+# metaai-api (Heroku-Ready Async Edition)
 
-Ultra low-RAM **Google Chrome + Xtigervnc + Openbox + noVNC + pure-Python FastAPI CDP API** for [Meta AI](https://www.meta.ai/) with automatic Heroku Postgres Fernet-encrypted cookie & Chrome profile persistence.
+Unofficial Python SDK and **Heroku-ready async REST API server** for Meta AI — multi-turn chat (`instant` + `thinking` modes), multi-contact conversation switching, image generation & proxying, and runtime cookie updates without redeploying.
 
-Built on the exact same battle-tested browser-based architecture as `ai-studio-api-heroku`:
-- **Live noVNC Login (`/`):** Open your Heroku URL, sign into `https://www.meta.ai/` directly in real Google Chrome (email, Facebook, Instagram, 2FA — no Cookie-Editor needed!).
-- **Automatic Heroku Postgres Persistence:** Syncs encrypted Meta AI cookies (`datr`, `ecto_1_sess`, `abra_sess`, `rd_challenge`, etc.) every 15s + live encrypted Chrome auth profile snapshots so you stay logged in across daily Heroku restarts.
-- **Pure-Python CDP (Zero Playwright / Zero Node.js Overhead):** Drives Chrome directly over `127.0.0.1:9222`, with an automatic RAM watchdog (`MEMORY_LIMIT_MB=600`, `CHROME_JS_MAX_MB=256`, `CHROME_RENDERER_LIMIT=1`) and O(1) long-context DOM reading.
-- **Full Chat + Image Generation + Uploads:** Supports `instant` / `thinking` in-place mode switching, multi-conversation switching (`conversation_id` / `chat_url`), generated image extraction (`original`, `jpeg`, `webp`, `png` via Pillow), and file/image uploads (`/api/chat/upload`, `/api/chat/upload/start`).
-- **100% Drop-In Compatible with `whatsapp-ai-agent-heroku`:** Works directly with the **Meta AI API** provider tab (text + automatic WhatsApp photo generation + per-contact `conversation_id`).
+> ⚠️ **Disclaimer:** Unofficial, reverse-engineered browser automation client. Not affiliated with Meta. Cookie-based auth (`ecto_1_sess`) can expire and may need refreshing from `https://www.meta.ai/`.
 
----
+## What's Fixed & Upgraded in v5.4.0
 
-## Quick Start on Heroku
-
-1. Deploy this repo/zip using the Heroku Container Stack (`heroku.yml` + `app.json`).
-2. Recommended Config Vars:
-   - `API_KEY` (auto-generated) — used as `X-API-Key` / `Authorization: Bearer`
-   - `SESSION_SECRET` (auto-generated) — Fernet encryption key for Postgres session backup
-   - `VNC_PASS` — strongly recommended password to protect the noVNC Chrome desktop
-   - `VNC_RESOLUTION` — `1024x600` (default) or `800x600` for lowest RAM
-   - `VNC_FRAMERATE` — `5` (default)
-   - `MEMORY_LIMIT_MB` — `600` (512 MB Basic dyno) or `1700` (Standard-2X)
-3. Open `https://YOUR_APP.herokuapp.com/` → enter `VNC_PASS` → log into `https://www.meta.ai/` inside Chrome.
-4. Within 5–15 seconds your encrypted session & Chrome profile auto-save to Heroku Postgres (`GET /health` shows `"cookies_configured": true`).
+1. **Fixed Turn-2+ Stale Reply Bug:** Both `PlaywrightBackend` and `BrowserBackend` now snapshot existing assistant message count, text, and media URLs before submitting, and wait strictly for a **new** reply/image (plus streaming completion detection).
+2. **Fixed Multi-line Prompt Submission:** Replaced slow character-by-character typing (`keyboard.type` which hit Enter on `\n`) with instant `fill()` / `insert_text()` + `Shift+Enter`, so multi-line prompts and system instructions submit intact.
+3. **Multi-Conversation Switching (`conversation_id` / `chat_url`):** Added `open_conversation(conversation_id)` and guaranteed fresh `new_chat()` isolation so multiple WhatsApp contacts never cross-contaminate threads.
+4. **Dedicated Single-Thread Playwright Worker (`worker.py`):** Runs all Playwright sync operations exclusively on one background thread, eliminating cross-thread `greenlet` crashes, event-loop blocking, and concurrent tab collisions.
+5. **Heroku H12-Safe Async Job API:** Added `POST /api/chat/start`, `POST /api/image/start`, `GET /api/chat/jobs/{job_id}`, `GET /api/chat/jobs/{job_id}/image/{index}`, and `POST /api/chat/cancel` so long image/chat generations never hit Heroku's 30-second router timeout.
+6. **Drop-In Compatible with `whatsapp-ai-agent-heroku`:** Exposes the exact `/health`, `/api/models`, `/api/chat/start`, `/api/chat/jobs/{id}?exclude_base64=true`, `/api/chat/jobs/{id}/image/{idx}`, and `/api/chat/cancel` contract expected by `whatsapp-ai-agent-heroku`'s **AI Studio API Server** tab.
+7. **Runtime Cookie Updates (Zero Redeploy):** Update `datr` / `ecto_1_sess` (or paste a raw `Cookie:` header / Cookie-Editor JSON) anytime via the built-in dashboard at `/` or `POST /cookies`. Persists to **Heroku PostgreSQL** (`DATABASE_URL`) or local disk (`DATA_DIR/cookies.json`) so cookies survive dyno restarts.
+8. **Auth Expiry Detection:** Detects login redirects/walls and immediately returns HTTP `401` instead of hanging until timeout.
+9. **Lean Pure-Python Docker Image:** Uses Playwright + Chromium directly (no Node.js / `agent-browser` bloat), dynamic `$PORT`, `--workers 1`, and memory-bounded image caching (40 MB cap).
 
 ---
 
-## Endpoint Summary
+## Deploying to Heroku
 
-| Method | Path (and Alias) | Auth | Purpose |
+### Option 1: Heroku Container Deploy (CLI)
+
+```bash
+heroku create your-metaai-app
+heroku stack:set container -a your-metaai-app
+heroku addons:create heroku-postgresql:essential-0 -a your-metaai-app
+heroku config:set API_KEY="$(openssl rand -hex 24)" -a your-metaai-app
+# Optional: set cookies via Config Vars, or paste them later at https://your-metaai-app.herokuapp.com/
+heroku config:set META_AI_DATR="..." META_AI_ECTO_1_SESS="..." -a your-metaai-app
+
+git init
+git add .
+git commit -m "Deploy Heroku-ready MetaAI API"
+heroku git:remote -a your-metaai-app
+git push heroku main
+```
+
+### Important Heroku Notes
+- **Always keep `web` dyno quantity = `1`.** Only one Chromium worker process should run (`--workers 1`).
+- **Dyno RAM:** Headless Chromium uses ~300–500 MB RAM. **Standard-2X (1 GB)** is recommended for best stability; **Standard-1X / Basic (512 MB)** works for light personal usage thanks to `--renderer-process-limit=1` and the 40 MB image cache cap.
+- **Refreshing expired cookies:** Open `https://your-metaai-app.herokuapp.com/` (or call `POST /cookies`), enter your `API_KEY`, paste your fresh `datr` + `ecto_1_sess` (or full Cookie header / Cookie-Editor JSON), and click **Save Cookies & Reload Browser**. No redeploy needed!
+
+---
+
+## Connecting to `whatsapp-ai-agent-heroku`
+
+Because this server implements the exact async job contract, you can plug it directly into **`whatsapp-ai-agent-heroku`** with zero code changes:
+
+1. Open your WhatsApp dashboard → **AI Settings** (gear icon).
+2. Switch **AI Provider** to **AI Studio API Server**.
+3. Set:
+   - **Server Base URL:** `https://your-metaai-app.herokuapp.com`
+   - **Client API Key (`X-API-Key`):** your `API_KEY` (or `META_AI_API_KEY`)
+   - **Model ID (Optional):** custom `instant` or `thinking` (or leave blank for default)
+4. Click **Test Server** (verifies `/health` and `/api/models`), then enable **Master Switch** and toggle any 1-on-1 chat to **AI**.
+
+---
+
+## REST API Reference
+
+Authentication (when `API_KEY` or `META_AI_API_KEY` is set): pass either `X-API-Key: <key>` or `Authorization: Bearer <key>`.
+
+| Endpoint | Method | Auth | Description |
 |---|---|---|---|
-| `GET` | `/` | VNC Pass | Live noVNC Google Chrome desktop for direct Meta AI login |
-| `GET` | `/health` (`/healthz`) | No | Server, CDP, auth cookies, and session backend health check |
-| `POST` | `/chat` (`/api/chat`) | Yes | Send prompt (+ optional JSON `files`) and wait for reply (sync) |
-| `POST` | `/api/chat/start` (`/chat/start`) | Yes | Queue async prompt (202 Accepted) — recommended for long replies & image generation |
-| `POST` | `/api/chat/upload` (`/chat/upload`) | Yes | Send prompt + `multipart/form-data` files/images (sync) |
-| `POST` | `/api/chat/upload/start` (`/chat/upload/start`) | Yes | Queue prompt + `multipart/form-data` files/images (async) |
-| `GET` | `/api/chat/jobs/{job_id}` (`/chat/jobs/{job_id}`) | Yes | Poll job status, `phase`, live `partial_text`, `image_count`, and final `result` (`?exclude_base64=true`) |
-| `GET` | `/api/chat/jobs/{job_id}/image/{index}` | Yes | Download generated image as binary bytes (`image/jpeg`, `image/webp`, `image/png`) |
-| `POST` | `/api/chat/cancel` (`/chat/cancel`) | Yes | Cancel active prompt immediately (`?force=true` closes CDP socket) |
-| `GET` | `/api/models` (`/models`) | Yes | List Meta AI modes (`instant`, `thinking`) |
-| `GET` | `/debug` (`/api/debug`, `/api/debug/page`) | Yes | Live CDP tabs, active task, and DOM state (`?init=true`) |
-| `GET` | `/screenshot` (`/api/screenshot`) | Yes | Capture active Chrome tab as PNG |
-| `POST` | `/reset` (`/api/reset`) | Yes | Cancel stuck task & disconnect CDP client without closing Chrome |
-| `GET` | `/api/session/status` (`/cookies/status`) | Yes | Session persistence & auth status |
-| `GET` | `/api/session/export` | Yes | Export Meta AI cookies (`?encrypted=true` or `false`) |
-| `POST` | `/api/session/import` (`/cookies`) | Yes | Import encrypted `blob` or Cookie-Editor JSON array |
-| `POST` | `/api/session/save` | Yes | Trigger immediate encrypted save to Postgres |
+| `/` | GET | No | Built-in status, test & cookie management dashboard |
+| `/health`, `/healthz` | GET | No | Liveness, browser status, worker busy flag, cookie status |
+| `/docs` | GET | No | Swagger UI |
+| `/api/models` | GET | Yes | Available modes (`["instant", "thinking"]`) |
+| `/api/chat/start` | POST | Yes | Start async chat job (`prompt`, `new_chat`, `chat_url`/`conversation_id`, `model`, `include_images`) |
+| `/api/image/start` | POST | Yes | Start async image generation job |
+| `/api/chat/jobs` | GET | Yes | List recent jobs |
+| `/api/chat/jobs/{job_id}` | GET | Yes | Poll job status (`?exclude_base64=true`) |
+| `/api/chat/jobs/{job_id}/image/{idx}` | GET | Yes | Fetch cached generated image bytes |
+| `/api/chat/cancel` | POST | Yes | Cancel running/queued job(s) |
+| `/cookies/status` | GET | Yes | Masked cookie & storage status |
+| `/cookies` | POST | Yes | Update cookies at runtime & reload browser |
+| `/cookies` | DELETE | Yes | Clear runtime-saved cookies (reverts to env) |
+| `/chat` | POST | Yes | Direct chat (`message`, `new_conversation`, `conversation_id`, `thinking_mode`) |
+| `/image`, `/generate-image` | POST | Yes | Direct image generation |
+| `/conversations` | GET | Yes | List Meta AI sidebar conversations |
+| `/media` | POST | Yes | Fetch media by GraphQL card ID |
+| `/reset` | POST | Yes | Close & reset browser session |
+
+### Example: Update Cookies at Runtime (Cookie-Editor JSON Array)
+
+Paste your exact Cookie-Editor JSON export directly as the request body (or via the dashboard at `/` or `META_AI_COOKIES_JSON` Heroku Config Var). All Playwright attributes (`domain`, `path`, `httpOnly`, `secure`, `sameSite`, `expirationDate` → `expires`, plus extra cookies like `rd_challenge`, `theme`, `wd`, `_fbp`, `dpr`, `sidebar_state`) are preserved automatically:
+
+```bash
+curl -X POST https://your-metaai-app.herokuapp.com/cookies \
+  -H "X-API-Key: YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '[
+    {"domain": ".meta.ai", "expirationDate": 1832188449, "httpOnly": true, "name": "datr", "path": "/", "sameSite": "lax", "secure": true, "value": "YOUR_DATR"},
+    {"domain": ".meta.ai", "expirationDate": 1829476649, "httpOnly": true, "name": "ecto_1_sess", "path": "/", "sameSite": "lax", "secure": true, "value": "YOUR_ECTO_1_SESS"}
+  ]'
+```
+
+### Example: Async Chat + Multi-Turn Resume
+
+```bash
+# Turn 1 (new chat)
+curl -X POST https://your-metaai-app.herokuapp.com/api/chat/start \
+  -H "X-API-Key: YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Hello Meta AI!", "new_chat": true, "model": "instant"}'
+
+# Poll result
+curl -H "X-API-Key: YOUR_API_KEY" \
+  "https://your-metaai-app.herokuapp.com/api/chat/jobs/<job_id>?exclude_base64=true"
+
+# Turn 2 (resume exact thread)
+curl -X POST https://your-metaai-app.herokuapp.com/api/chat/start \
+  -H "X-API-Key: YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Remember what I said?", "new_chat": false, "chat_url": "<conversation_id>"}'
+```
 
 ---
 
-## WhatsApp AI Agent Integration
+## Local Development
 
-In `whatsapp-ai-agent-heroku` → **AI Settings** → **Meta AI API**:
-- **Server Base URL:** `https://YOUR_METAAI_NOVNC_APP.herokuapp.com`
-- **API Key:** your Heroku `API_KEY`
-- **Mode:** `instant` or `thinking`
-- Click **Save AI Settings** → **Test Server**. Every WhatsApp contact gets its own isolated `conversation_id`, and asking Meta AI to create an image sends a native JPEG photo + caption back on WhatsApp!
+```bash
+pip install -e ".[all,dev]"
+playwright install chromium
+python -m metaai_api.api_server
+```
+
+## License
+
+MIT
