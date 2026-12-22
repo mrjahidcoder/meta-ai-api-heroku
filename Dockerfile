@@ -1,10 +1,13 @@
 # Lean pure-Python Playwright + Chromium image for Heroku & Docker (no Node.js required)
-FROM python:3.11-slim
+FROM python:3.11-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    XDG_CONFIG_HOME=/tmp/.config \
+    XDG_CACHE_HOME=/tmp/.cache \
     META_AI_HEADED=false \
     META_AI_BROWSER_BACKEND=playwright \
     META_AI_DEFAULT_MODE=instant \
@@ -20,21 +23,25 @@ COPY requirements.txt pyproject.toml ./
 RUN pip install --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# Install Chromium and its Linux shared libraries into a world-readable location
-RUN playwright install --with-deps chromium && \
+# Install libatomic1 first (required by Playwright's bundled Node driver),
+# then install Chromium + Linux shared libraries into a world-readable path.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libatomic1 ca-certificates && \
+    playwright install --with-deps chromium && \
     chmod -R a+rX /ms-playwright && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy source and install package
 COPY src ./src
 COPY README.md LICENSE MANIFEST.in ./
-RUN pip install --no-cache-dir --no-deps .
+RUN pip install --no-cache-dir --no-deps . && \
+    python -c "import metaai_api.api_server; print('metaai_api import OK')"
 
-# Run as non-root user (compatible with Heroku dynamic UIDs)
+# Run as non-root user (also writable by Heroku's dynamic random UIDs)
 RUN useradd -m -u 10001 metaai && \
-    mkdir -p /tmp/metaai-data /data && \
-    chown -R metaai:metaai /app /tmp/metaai-data /data && \
-    chmod -R g+rwX /tmp/metaai-data /data
+    mkdir -p /tmp/metaai-data /tmp/.config /tmp/.cache /data && \
+    chown -R metaai:metaai /app /tmp/metaai-data /tmp/.config /tmp/.cache /data && \
+    chmod 1777 /tmp/metaai-data /tmp/.config /tmp/.cache /data
 
 USER metaai
 
@@ -43,5 +50,5 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.getenv('PORT', '8000') + '/health', timeout=4)" || exit 1
 
-# Dynamic $PORT support for Heroku; strictly --workers 1 for single browser instance
-CMD ["sh", "-c", "uvicorn metaai_api.api_server:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
+# Dynamic $PORT support for Heroku; exec forwards SIGTERM directly to uvicorn; strictly --workers 1
+CMD ["sh", "-c", "exec uvicorn metaai_api.api_server:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
