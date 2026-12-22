@@ -36,12 +36,15 @@ SNAPSHOT_JS_INLINE = (
     "    .filter(s => s && (s.includes('fbcdn') || s.includes('scontent') || s.includes('metaaiusercontent')));"
     "  const msgs = document.querySelectorAll('[data-testid=\"assistant-message\"], [class*=\"assistant-message\"]');"
     "  const last = msgs.length ? msgs[msgs.length - 1] : null;"
-    "  const md = last ? last.querySelector('.markdown-content, .prose') : null;"
-    "  const lastText = last ? ((md ? (md.innerText || md.textContent) : (last.innerText || last.textContent)) || '').trim() : '';"
+    "  const prose = last ? Array.from(last.querySelectorAll('.prose.ur-markdown, .prose, .ur-markdown')).filter(n => !n.closest('[data-testid=\"thinking-status\"], [data-testid=\"subagent-cot-list\"]')) : [];"
+    "  const mds = last ? Array.from(last.querySelectorAll('.markdown-content')).filter(n => !n.querySelector('[data-testid=\"thinking-status\"], [data-testid=\"subagent-cot-list\"]')) : [];"
+    "  const target = prose.length ? prose[prose.length - 1] : (mds.length ? mds[mds.length - 1] : null);"
+    "  const lastText = target ? ((target.innerText || target.textContent) || '').trim() : '';"
     "  const feed = document.querySelector('div[role=\"feed\"][aria-label=\"Conversation messages\"]');"
     "  const feedBusy = feed ? feed.getAttribute('aria-busy') === 'true' : false;"
+    "  const stopBtn = document.querySelector('button[data-testid=\"composer-stop-button\"], button[aria-label*=\"Stop\" i]');"
     "  const done = last ? (last.getAttribute('data-streaming-complete') === 'true' || last.getAttribute('data-streaming-state') === 'DONE') : false;"
-    "  return { mediaUrls: Array.from(new Set(urls)), assistantCount: msgs.length, lastText, isGenerating: feedBusy || (last ? last.getAttribute('data-streaming-complete') === 'false' : false), isComplete: done };"
+    "  return { mediaUrls: Array.from(new Set(urls)), assistantCount: msgs.length, lastText, isGenerating: feedBusy || Boolean(stopBtn && stopBtn.offsetParent !== null) || (last ? last.getAttribute('data-streaming-complete') === 'false' : false), isComplete: done };"
     "})()"
 )
 

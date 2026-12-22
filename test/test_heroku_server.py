@@ -18,7 +18,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from metaai_api.exceptions import AuthenticationError, CancelledError, TimeoutError as MetaAITimeoutError
-from metaai_api.playwright_backend import PlaywrightBackend
+from metaai_api.playwright_backend import PlaywrightBackend, SNAPSHOT_JS
 from metaai_api.storage import CookieStore, _normalize_pg_dsn
 from metaai_api.utils import (
     conversation_url,
@@ -493,6 +493,50 @@ class PlaywrightBackendBugFixTests(unittest.TestCase):
             urls, text = backend._wait_for_response(timeout=30, prev_count=1, prev_text="OK")
         self.assertEqual(urls, [])
         self.assertEqual(text, "SECOND")
+
+    def test_snapshot_js_skips_show_thinking_and_extracts_prose_answer(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not installed in this interpreter")
+
+        html = """
+        <div role="feed" aria-label="Conversation messages" aria-busy="false">
+          <div role="article" aria-label="Meta AI response">
+            <div data-testid="assistant-message" data-streaming-state="DONE" data-streaming-complete="true">
+              <div class="mx-auto flex w-full max-w-conversation items-start gap-3">
+                <div class="markdown-content min-w-0">
+                  <div class="select-none cursor-pointer" role="button" tabindex="0">
+                    <div data-testid="thinking-status" data-thinking-state="in-progress">Show thinking</div>
+                  </div>
+                  <div data-testid="subagent-cot-list" data-subagent-list-phase="live"></div>
+                </div>
+              </div>
+              <div class="mt-4">
+                <div class="markdown-content min-w-0">
+                  <div class="prose prose-trimmed ur-markdown citation-aware">
+                    <p dir="auto">Hello! How can I help you today?</p>
+                  </div>
+                </div>
+              </div>
+              <button data-testid="sources-pill">Sources</button>
+            </div>
+          </div>
+        </div>
+        """
+        with sync_playwright() as p:
+            b = p.chromium.launch(headless=True)
+            try:
+                page = b.new_page()
+                page.set_content(html)
+                snap = page.evaluate(SNAPSHOT_JS)
+            finally:
+                b.close()
+
+        self.assertEqual(snap["assistantCount"], 1)
+        self.assertTrue(snap["isComplete"])
+        self.assertFalse(snap["isGenerating"])
+        self.assertEqual(snap["lastText"], "Hello! How can I help you today?")
 
     def test_logged_out_landing_page_raises_auth_error(self):
         backend = PlaywrightBackend({"datr": "d", "ecto_1_sess": "e"})

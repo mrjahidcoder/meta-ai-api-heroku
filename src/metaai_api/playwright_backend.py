@@ -74,7 +74,7 @@ NEW_CHAT_SELECTORS = (
     'button:has-text("New chat")',
 )
 
-SNAPSHOT_JS = """
+SNAPSHOT_JS = r"""
 () => {
     const mediaUrls = [];
     const seen = new Set();
@@ -88,8 +88,36 @@ SNAPSHOT_JS = """
 
     const extractReplyText = (el) => {
         if (!el) return '';
-        const md = el.querySelector('.markdown-content, .prose, [data-slot="markdown"]');
-        return ((md ? (md.innerText || md.textContent) : (el.innerText || el.textContent)) || '').trim();
+        const proseNodes = Array.from(el.querySelectorAll('.prose.ur-markdown, .prose, .ur-markdown'))
+            .filter(n => !n.closest('[data-testid="thinking-status"], [data-testid="subagent-cot-list"]'));
+        if (proseNodes.length > 0) {
+            const txt = proseNodes
+                .map(n => (n.innerText || n.textContent || '').trim())
+                .filter(Boolean)
+                .join('\n\n')
+                .trim();
+            if (txt && !/^(show thinking|hide thinking|thinking\.{0,3})$/i.test(txt)) return txt;
+        }
+        const mdNodes = Array.from(el.querySelectorAll('.markdown-content, [data-slot="markdown"]'))
+            .filter(n =>
+                !n.querySelector('[data-testid="thinking-status"], [data-testid="subagent-cot-list"]') &&
+                !n.closest('[data-testid="thinking-status"], [data-testid="subagent-cot-list"]')
+            );
+        if (mdNodes.length > 0) {
+            const txt = mdNodes
+                .map(n => (n.innerText || n.textContent || '').trim())
+                .filter(Boolean)
+                .join('\n\n')
+                .trim();
+            if (txt && !/^(show thinking|hide thinking|thinking\.{0,3})$/i.test(txt)) return txt;
+        }
+        const clone = el.cloneNode(true);
+        for (const rm of clone.querySelectorAll('[data-testid="thinking-status"], [data-testid="subagent-cot-list"], [data-testid="sources-pill"], button, [role="button"]')) {
+            rm.remove();
+        }
+        const fallback = (clone.innerText || clone.textContent || '').trim();
+        if (!fallback || /^(show thinking|hide thinking|thinking\.{0,3})$/i.test(fallback)) return '';
+        return fallback;
     };
 
     const primaryMsgs = Array.from(document.querySelectorAll('[data-testid="assistant-message"]'));
@@ -146,7 +174,7 @@ SNAPSHOT_JS = """
     const feed = document.querySelector('div[role="feed"][aria-label="Conversation messages"]');
     const feedBusy = feed ? feed.getAttribute('aria-busy') === 'true' : false;
     const stopBtn = document.querySelector(
-        'button[aria-label*="Stop" i], button[data-testid*="stop" i]'
+        'button[data-testid="composer-stop-button"], button[aria-label*="Stop" i], button[data-testid*="stop" i]'
     );
     const stopVisible = Boolean(stopBtn && stopBtn.offsetParent !== null);
     const attrStreaming = streamingComplete === 'false' || (streamingState !== null && streamingState !== 'DONE' && streamingState !== '');
@@ -169,7 +197,7 @@ SNAPSHOT_JS = """
 }
 """
 
-AUTH_CHECK_JS = """
+AUTH_CHECK_JS = r"""
 () => {
     const href = (window.location && window.location.href) || '';
     const loggedOutComposer = Boolean(
@@ -220,7 +248,8 @@ AUTH_CHECK_JS = """
 """
 
 NOISE_LINES = frozenset({
-    "instant", "thinking", "copy", "good response", "bad response", "share",
+    "instant", "thinking", "show thinking", "hide thinking", "thinking...", "sources",
+    "copy", "good response", "bad response", "share",
     "regenerate", "retry", "like", "dislike", "more", "stop", "send",
     "new chat", "ask meta ai", "ask meta ai...", "ask meta ai anything...", "meta ai",
     "meta ai can make mistakes. check important info.",

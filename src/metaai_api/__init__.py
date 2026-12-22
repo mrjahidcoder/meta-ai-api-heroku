@@ -10,7 +10,7 @@ Uses browser automation (Playwright / agent-browser) as the primary method,
 which works for ANY prompt. Also supports legacy HTTP/WebSocket methods for advanced users.
 """
 
-__version__ = "5.4.1"
+__version__ = "5.4.2"
 __author__ = "Ashiq Hussain Mir"
 __license__ = "MIT"
 __url__ = "https://github.com/mir-ashiq/metaai-api"
