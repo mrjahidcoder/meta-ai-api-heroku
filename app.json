@@ -1,0 +1,52 @@
+{
+  "name": "Meta AI API Server (Heroku)",
+  "description": "Heroku-ready async REST API & single-worker Playwright server for Meta AI with multi-conversation switching, image forwarding, runtime cookie updates (PostgreSQL-backed), and drop-in compatibility with whatsapp-ai-agent-heroku.",
+  "keywords": [
+    "meta-ai",
+    "metaai",
+    "playwright",
+    "fastapi",
+    "heroku",
+    "docker",
+    "whatsapp-ai"
+  ],
+  "success_url": "/",
+  "stack": "container",
+  "env": {
+    "API_KEY": {
+      "description": "Auto-generated secret for X-API-Key / Authorization: Bearer authentication.",
+      "generator": "secret"
+    },
+    "META_AI_DATR": {
+      "description": "Optional at deploy time: Meta AI 'datr' cookie from https://www.meta.ai/ (can also be pasted later in the built-in dashboard at / or via POST /cookies).",
+      "required": false
+    },
+    "META_AI_ECTO_1_SESS": {
+      "description": "Optional at deploy time: Meta AI 'ecto_1_sess' cookie from https://www.meta.ai/ (can also be updated anytime at / or via POST /cookies without redeploying).",
+      "required": false
+    },
+    "META_AI_ABRA_SESS": {
+      "description": "Optional: Meta AI 'abra_sess' cookie (required in some regions).",
+      "required": false
+    },
+    "META_AI_DEFAULT_MODE": {
+      "description": "Default Meta AI response mode: 'instant' (fast) or 'thinking' (deeper reasoning).",
+      "value": "instant",
+      "required": false
+    },
+    "META_AI_TIMEOUT_SECONDS": {
+      "description": "Default max seconds per Meta AI generation job (30-600).",
+      "value": "120",
+      "required": false
+    },
+    "DATA_DIR": {
+      "description": "Writable ephemeral directory on Heroku (runtime cookie updates are persisted in PostgreSQL via DATABASE_URL).",
+      "value": "/tmp/metaai-data"
+    }
+  },
+  "addons": [
+    {
+      "plan": "heroku-postgresql:essential-0"
+    }
+  ]
+}

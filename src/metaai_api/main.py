@@ -1,0 +1,321 @@
+"""
+MetaAI — Main entry point for the Meta AI SDK.
+
+Provides image generation, multi-turn chat with conversation switching,
+conversation management, and media fetching. Uses browser automation
+(Playwright or agent-browser) as the primary method.
+"""
+from __future__ import annotations
+
+import os
+import threading
+from typing import Any, Dict, Generator, List, Optional, Union
+
+from .browser import BrowserBackend
+from .client import MetaAIClient
+from .exceptions import (
+    AuthenticationError,
+    BrowserNotInstalledError,
+    GenerationError,
+    MetaAIError,
+    TimeoutError,
+)
+from .generation import GenerationAPI
+from .utils import DEFAULT_UA, conversation_url, extract_conversation_id, get_cookies_from_env, logger
+
+__version__ = "5.4.0"
+
+
+class MetaAI:
+    """Meta AI SDK client."""
+
+    def __init__(
+        self,
+        cookies: Optional[Dict[str, str]] = None,
+        access_token: Optional[str] = None,
+        headed: bool = False,
+        session_name: str = "metaai",
+        user_agent: str = DEFAULT_UA,
+        fb_email: Optional[str] = None,
+        fb_password: Optional[str] = None,
+        backend: str = "auto",
+    ):
+        if cookies is None:
+            cookies = get_cookies_from_env()
+
+        if not cookies.get("datr") or not cookies.get("ecto_1_sess"):
+            raise MetaAIError(
+                "cookies with 'datr' and 'ecto_1_sess' are required.\n\n"
+                "Get them from:\n"
+                "1. Open https://www.meta.ai/ and log in\n"
+                "2. DevTools (F12) → Application → Cookies\n"
+                "3. Copy 'datr' and 'ecto_1_sess' values\n\n"
+                "Or set env vars: META_AI_DATR and META_AI_ECTO_1_SESS"
+            )
+
+        self.cookies = dict(cookies)
+        self.access_token = access_token or os.getenv("META_AI_ACCESS_TOKEN")
+        self.headed = headed
+        self.session_name = session_name
+        self.user_agent = user_agent
+        self.fb_email = fb_email
+        self.fb_password = fb_password
+        self.backend_preference = (backend or "auto").strip().lower()
+
+        self.client = MetaAIClient(
+            cookies=self.cookies,
+            access_token=self.access_token,
+            user_agent=user_agent,
+        )
+
+        self._browser: Optional[Any] = None
+        self.backend_name: Optional[str] = None
+
+        self.generation_api = GenerationAPI(
+            session=self.client.session,
+            cookies=self.cookies,
+            access_token=self.access_token,
+        )
+
+    def is_browser_ready(self) -> bool:
+        """Return True if the browser backend is currently alive."""
+        if self._browser is None:
+            return False
+        if hasattr(self._browser, "is_alive"):
+            return bool(self._browser.is_alive())
+        return bool(getattr(self._browser, "_ready", False))
+
+    def _get_browser(self):
+        """Get or create the browser backend.
+
+        Prefers Playwright (pure Python, faster, lower RAM in Docker/Heroku)
+        when available, falling back to agent-browser if Playwright is not installed.
+        """
+        if self._browser is not None and self.is_browser_ready():
+            return self._browser
+
+        if self._browser is not None:
+            try:
+                self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
+
+        use_playwright = self.backend_preference in ("auto", "playwright")
+        if use_playwright:
+            try:
+                from .playwright_backend import PlaywrightBackend, sync_playwright
+                if sync_playwright is not None:
+                    self._browser = PlaywrightBackend(
+                        cookies=self.cookies,
+                        headed=self.headed,
+                        session_name=self.session_name,
+                        user_agent=self.user_agent,
+                    )
+                    self.backend_name = "playwright"
+                    logger.info("Using Playwright backend")
+                elif self.backend_preference == "playwright":
+                    raise BrowserNotInstalledError("Playwright is not installed.")
+            except ImportError:
+                if self.backend_preference == "playwright":
+                    raise BrowserNotInstalledError("Playwright is not installed.")
+
+        if self._browser is None:
+            self._browser = BrowserBackend(
+                cookies=self.cookies,
+                headed=self.headed,
+                session_name=self.session_name,
+                user_agent=self.user_agent,
+            )
+            self.backend_name = "agent-browser"
+            logger.info("Using agent-browser backend")
+
+        self._browser.setup()
+        self.generation_api.browser = self._browser
+        return self._browser
+
+    # ================================================================
+    # Image Generation
+    # ================================================================
+
+    def generate_image_new(
+        self,
+        prompt: str,
+        orientation: str = "VERTICAL",
+        num_images: int = 1,
+        new_conversation: bool = False,
+        conversation_id: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Generate images using the browser method."""
+        timeout = kwargs.get("timeout", 120)
+        self._get_browser()
+        return self.generation_api.generate_image(
+            prompt,
+            timeout=timeout,
+            new_conversation=new_conversation,
+            conversation_id=conversation_id,
+            cancel_event=cancel_event,
+        )
+
+    def generate_image(self, prompt: str, **kwargs) -> Dict[str, Any]:
+        """Alias for generate_image_new (backward compatibility)."""
+        return self.generate_image_new(prompt, **kwargs)
+
+    # ================================================================
+    # Video Generation (NOT AVAILABLE on Meta AI)
+    # ================================================================
+
+    def generate_video_new(
+        self,
+        prompt: str,
+        auto_poll: bool = True,
+        max_poll_attempts: int = 15,
+        poll_wait_seconds: int = 3,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        timeout = kwargs.get("timeout", 180)
+        return self.generation_api.generate_video(prompt, timeout=timeout)
+
+    def generate_video(self, prompt: str, **kwargs) -> Dict[str, Any]:
+        return self.generate_video_new(prompt, **kwargs)
+
+    def extend_video(
+        self,
+        media_id: str,
+        source_media_url: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        auto_poll: bool = True,
+        max_poll_attempts: int = 15,
+        poll_wait_seconds: int = 3,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        raise GenerationError(
+            "Video generation (extend) is not available on Meta AI. "
+            "Meta AI does not currently support video generation."
+        )
+
+    # ================================================================
+    # Chat
+    # ================================================================
+
+    def prompt(
+        self,
+        message: str,
+        stream: bool = False,
+        attempts: int = 0,
+        new_conversation: bool = True,
+        conversation_id: Optional[str] = None,
+        images: Optional[list] = None,
+        media_ids: Optional[list] = None,
+        attachment_metadata: Optional[Dict[str, Any]] = None,
+        is_image_generation: bool = False,
+        orientation: Optional[str] = None,
+        timeout: int = 120,
+        thinking_mode: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+        **kwargs,
+    ) -> Union[Dict, Generator[Dict, None, None]]:
+        """Send a chat prompt to Meta AI with optional conversation resumption."""
+        browser = self._get_browser()
+        clean_cid = None if new_conversation else extract_conversation_id(conversation_id)
+
+        result = browser.send_message(
+            message,
+            timeout=timeout,
+            thinking_mode=thinking_mode,
+            new_conversation=bool(new_conversation),
+            conversation_id=clean_cid,
+            cancel_event=cancel_event,
+        )
+        out_cid = result.get("conversation_id") or clean_cid or None
+        urls = result.get("urls") or []
+        text = result.get("text") or ""
+        return {
+            "message": text,
+            "text": text,
+            "urls": urls,
+            "image_urls": urls,
+            "conversation_id": out_cid,
+            "url": result.get("url") or conversation_url(out_cid),
+            "raw": result,
+        }
+
+    def retry(
+        self,
+        message: str,
+        stream: bool = False,
+        attempts: int = 0,
+        new_conversation: bool = False,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        return self.prompt(message, stream=stream, new_conversation=new_conversation, **kwargs)
+
+    # ================================================================
+    # Conversation Management
+    # ================================================================
+
+    def list_conversations(self) -> List[Dict[str, str]]:
+        self._get_browser()
+        return self._browser.list_conversations()
+
+    def new_conversation(self) -> None:
+        self._get_browser()
+        self._browser.new_chat()
+
+    def open_conversation(self, conversation_id: str) -> None:
+        self._get_browser()
+        self._browser.open_conversation(conversation_id)
+
+    # ================================================================
+    # Media Fetching (HTTP)
+    # ================================================================
+
+    def fetch_card_media(self, card_id: str, card_type: str = "IMAGE_CARD") -> Dict[str, Any]:
+        return self.generation_api.fetch_imagine_card_media(card_id, card_type)
+
+    # ================================================================
+    # DGW Frame Replay (Advanced)
+    # ================================================================
+
+    def replay_frame(self, frame_b64: str, timeout: int = 90) -> Dict[str, Any]:
+        return self.client.replay_frame(frame_b64, timeout=timeout)
+
+    # ================================================================
+    # Warmup
+    # ================================================================
+
+    def warmup_conversation(self, conversation_id: str) -> bool:
+        return self.client.warmup_conversation(conversation_id)
+
+    # ================================================================
+    # Cookie Management
+    # ================================================================
+
+    def get_cookies(self) -> dict:
+        return self.cookies
+
+    def get_cookies_dict(self) -> Dict[str, str]:
+        return self.cookies
+
+    def get_cookie_header(self) -> str:
+        return "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+
+    def get_access_token(self) -> Optional[str]:
+        return self.access_token
+
+    # ================================================================
+    # Cleanup
+    # ================================================================
+
+    def close(self) -> None:
+        if self._browser is not None:
+            self._browser.close()
+            self._browser = None
+
+    def __enter__(self) -> "MetaAI":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
