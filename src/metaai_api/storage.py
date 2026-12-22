@@ -22,7 +22,9 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from .utils import (
     HTTP_ONLY_DEFAULTS,
     build_default_cookie_records,
+    filter_meta_browser_cookies,
     get_cookie_records_from_env,
+    is_meta_ai_domain,
     logger,
     mask_secret,
     normalize_playwright_cookie,
@@ -147,8 +149,58 @@ def _merge_cookie_records(
         if rec:
             by_key[(rec["domain"], rec["name"])] = rec
     merged_records = list(by_key.values())
-    cookies_map = {rec["name"]: rec["value"] for rec in merged_records}
+    cookies_map: Dict[str, str] = {}
+    for rec in merged_records:
+        if not is_meta_ai_domain(rec.get("domain")):
+            cookies_map[rec["name"]] = rec["value"]
+    for rec in merged_records:
+        if is_meta_ai_domain(rec.get("domain")):
+            cookies_map[rec["name"]] = rec["value"]
     return cookies_map, merged_records
+
+
+def _sanitize_origins(origins: Any, max_bytes: int = 256 * 1024) -> List[Dict[str, Any]]:
+    """Keep only Meta AI localStorage origins, bounded in size for fast Postgres persistence."""
+    if not isinstance(origins, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    used = 0
+    for item in origins:
+        if not isinstance(item, dict):
+            continue
+        origin = str(item.get("origin") or "").strip()
+        if not origin.startswith("https://") or not any(
+            h in origin.lower() for h in ("meta.ai", "meta.com")
+        ):
+            continue
+        ls_raw = item.get("localStorage")
+        if not isinstance(ls_raw, list):
+            continue
+        clean_ls: List[Dict[str, str]] = []
+        for entry in ls_raw:
+            if not isinstance(entry, dict):
+                continue
+            k = entry.get("name")
+            v = entry.get("value")
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            entry_size = len(k) + len(v)
+            if entry_size > 32768 or used + entry_size > max_bytes:
+                continue
+            clean_ls.append({"name": k, "value": v})
+            used += entry_size
+        if clean_ls:
+            out.append({"origin": origin, "localStorage": clean_ls})
+    return out
+
+
+def _cookie_records_fingerprint(records: List[Dict[str, Any]], origins: Optional[List[Dict[str, Any]]] = None) -> str:
+    pairs = sorted(
+        (str(r.get("domain", "")), str(r.get("name", "")), str(r.get("value", "")))
+        for r in records
+    )
+    orig_count = sum(len(o.get("localStorage") or []) for o in (origins or []) if isinstance(o, dict))
+    return json.dumps([pairs, orig_count], separators=(",", ":"))
 
 
 class CookieStore:
@@ -218,8 +270,10 @@ class CookieStore:
                     c_recs = build_default_cookie_records(c_map)
                 self._saved_record = {
                     "from_api": True,
+                    "source": str(record.get("source") or "api"),
                     "cookies": c_map,
                     "cookie_records": c_recs,
+                    "origins": _sanitize_origins(record.get("origins")),
                     "access_token": str(record.get("access_token") or "").strip(),
                     "updated_at": int(record.get("updated_at") or 0),
                 }
@@ -268,8 +322,9 @@ class CookieStore:
                 return {
                     "cookies": cookies_map,
                     "cookie_records": merged_records,
+                    "origins": list(self._saved_record.get("origins") or []),
                     "access_token": token or None,
-                    "source": "api",
+                    "source": str(self._saved_record.get("source") or "api"),
                     "updated_at": self._saved_record.get("updated_at") or 0,
                 }
 
@@ -277,6 +332,7 @@ class CookieStore:
                 return {
                     "cookies": env_cookies,
                     "cookie_records": env_records,
+                    "origins": [],
                     "access_token": env_token or None,
                     "source": "env",
                     "updated_at": 0,
@@ -285,6 +341,7 @@ class CookieStore:
             return {
                 "cookies": {},
                 "cookie_records": [],
+                "origins": [],
                 "access_token": env_token or None,
                 "source": "none",
                 "updated_at": 0,
@@ -372,14 +429,62 @@ class CookieStore:
 
             record = {
                 "from_api": True,
+                "source": "api",
                 "cookies": cookies_map,
                 "cookie_records": merged_records,
+                "origins": [] if should_replace else list((self._saved_record or {}).get("origins") or []),
                 "access_token": next_token,
                 "updated_at": int(time.time() * 1000),
             }
             self._persist(record)
             self._saved_record = record
             return self.get_public_status()
+
+    def save_browser_session(
+        self,
+        raw_cookies: List[Dict[str, Any]],
+        *,
+        origins: Optional[List[Dict[str, Any]]] = None,
+        source: str = "login",
+        only_if_changed: bool = False,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Persist cookies & localStorage captured directly from the live Playwright browser.
+
+        Returns (saved_now, public_status). Refuses to overwrite a valid saved session
+        unless both Meta AI 'datr' and 'ecto_1_sess' cookies are present.
+        """
+        with self._lock:
+            cookies_map, filtered_records = filter_meta_browser_cookies(raw_cookies)
+            if not cookies_map.get("datr") or not cookies_map.get("ecto_1_sess"):
+                return False, self.get_public_status()
+
+            clean_origins = _sanitize_origins(origins)
+            if only_if_changed and self._saved_record:
+                prev_fp = _cookie_records_fingerprint(
+                    self._saved_record.get("cookie_records") or [],
+                    self._saved_record.get("origins") or [],
+                )
+                next_fp = _cookie_records_fingerprint(filtered_records, clean_origins)
+                if prev_fp == next_fp:
+                    return False, self.get_public_status()
+
+            current_token = str((self._saved_record or {}).get("access_token") or self._env_access_token() or "")
+            eff_source = source if source in ("login", "api") else "login"
+            if only_if_changed and self._saved_record and self._saved_record.get("source"):
+                eff_source = str(self._saved_record["source"])
+
+            record = {
+                "from_api": True,
+                "source": eff_source,
+                "cookies": cookies_map,
+                "cookie_records": filtered_records,
+                "origins": clean_origins or list((self._saved_record or {}).get("origins") or []),
+                "access_token": current_token,
+                "updated_at": int(time.time() * 1000),
+            }
+            self._persist(record)
+            self._saved_record = record
+            return True, self.get_public_status()
 
     def clear_saved(self) -> Dict[str, Any]:
         """Clear runtime API-saved cookies (reverts to env vars if set)."""

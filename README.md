@@ -1,8 +1,5 @@
 # metaai-api (Heroku-Ready Async Edition)
 
-[![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://dashboard.heroku.com/new?template=https://github.com/mrjahidcoder/meta-ai-api-heroku/tree/main)
-
-
 Unofficial Python SDK and **Heroku-ready async REST API server** for Meta AI — multi-turn chat (`instant` + `thinking` modes), multi-contact conversation switching, image generation & proxying, and runtime cookie updates without redeploying.
 
 > ⚠️ **Disclaimer:** Unofficial, reverse-engineered browser automation client. Not affiliated with Meta. Cookie-based auth (`ecto_1_sess`) can expire and may need refreshing from `https://www.meta.ai/`.

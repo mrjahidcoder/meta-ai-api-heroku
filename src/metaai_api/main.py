@@ -31,7 +31,7 @@ from .utils import (
     parse_cookie_records,
 )
 
-__version__ = "5.4.4"
+__version__ = "5.5.0"
 
 
 class MetaAI:
@@ -48,8 +48,10 @@ class MetaAI:
         fb_password: Optional[str] = None,
         backend: str = "auto",
         cookie_records: Optional[List[Dict[str, Any]]] = None,
+        origins: Optional[List[Dict[str, Any]]] = None,
+        allow_empty_cookies: bool = False,
     ):
-        if cookies is None:
+        if cookies is None and not allow_empty_cookies:
             cookies_map, parsed_records = get_cookie_records_from_env()
         else:
             cookies_map, parsed_records = parse_cookie_records(cookies)
@@ -61,7 +63,7 @@ class MetaAI:
                 for rec in clean_recs:
                     cookies_map[rec["name"]] = rec["value"]
 
-        if not cookies_map.get("datr") or not cookies_map.get("ecto_1_sess"):
+        if not allow_empty_cookies and (not cookies_map.get("datr") or not cookies_map.get("ecto_1_sess")):
             raise MetaAIError(
                 "cookies with 'datr' and 'ecto_1_sess' are required.\n\n"
                 "You can pass a Cookie-Editor JSON array, a Cookie header string, a dict, "
@@ -70,6 +72,7 @@ class MetaAI:
 
         self.cookies = cookies_map
         self.cookie_records = parsed_records
+        self.origins: List[Dict[str, Any]] = list(origins) if isinstance(origins, list) else []
         self.access_token = access_token or os.getenv("META_AI_ACCESS_TOKEN")
         self.headed = headed
         self.session_name = session_name
@@ -125,6 +128,7 @@ class MetaAI:
                     self._browser = PlaywrightBackend(
                         cookies=self.cookies,
                         cookie_records=self.cookie_records,
+                        origins=self.origins,
                         headed=self.headed,
                         session_name=self.session_name,
                         user_agent=self.user_agent,
@@ -147,7 +151,12 @@ class MetaAI:
             self.backend_name = "agent-browser"
             logger.info("Using agent-browser backend")
 
-        self._browser.setup(**({"on_progress": kwargs.get("on_progress")} if kwargs.get("on_progress") and hasattr(self._browser, "capture_debug_state") else {}))
+        setup_kwargs: Dict[str, Any] = {}
+        if kwargs.get("on_progress") and hasattr(self._browser, "capture_debug_state"):
+            setup_kwargs["on_progress"] = kwargs.get("on_progress")
+        if kwargs.get("allow_logged_out") and hasattr(self._browser, "login_capture_frame"):
+            setup_kwargs["allow_logged_out"] = True
+        self._browser.setup(**setup_kwargs)
         self.generation_api.browser = self._browser
         return self._browser
 
@@ -335,6 +344,12 @@ class MetaAI:
         if self._browser is None or not hasattr(self._browser, "capture_debug_state"):
             return {"alive": False, "url": None, "title": None, "screenshot": None}
         return self._browser.capture_debug_state(take_screenshot=take_screenshot)
+
+    def export_session_state(self):
+        """Export live cookies and localStorage origins from the browser backend."""
+        if self._browser is None or not hasattr(self._browser, "export_session_state"):
+            return [], []
+        return self._browser.export_session_state()
 
     def close(self) -> None:
         if self._browser is not None:
