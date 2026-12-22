@@ -31,7 +31,7 @@ from .utils import (
     parse_cookie_records,
 )
 
-__version__ = "5.4.0"
+__version__ = "5.4.1"
 
 
 class MetaAI:
@@ -101,7 +101,7 @@ class MetaAI:
             return bool(self._browser.is_alive())
         return bool(getattr(self._browser, "_ready", False))
 
-    def _get_browser(self):
+    def _get_browser(self, **kwargs):
         """Get or create the browser backend.
 
         Prefers Playwright (pure Python, faster, lower RAM in Docker/Heroku)
@@ -147,7 +147,7 @@ class MetaAI:
             self.backend_name = "agent-browser"
             logger.info("Using agent-browser backend")
 
-        self._browser.setup()
+        self._browser.setup(**({"on_progress": kwargs.get("on_progress")} if kwargs.get("on_progress") and hasattr(self._browser, "capture_debug_state") else {}))
         self.generation_api.browser = self._browser
         return self._browser
 
@@ -232,20 +232,24 @@ class MetaAI:
         timeout: int = 120,
         thinking_mode: bool = False,
         cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Any] = None,
         **kwargs,
     ) -> Union[Dict, Generator[Dict, None, None]]:
         """Send a chat prompt to Meta AI with optional conversation resumption."""
-        browser = self._get_browser()
+        browser = self._get_browser(on_progress=on_progress)
         clean_cid = None if new_conversation else extract_conversation_id(conversation_id)
 
-        result = browser.send_message(
-            message,
-            timeout=timeout,
-            thinking_mode=thinking_mode,
-            new_conversation=bool(new_conversation),
-            conversation_id=clean_cid,
-            cancel_event=cancel_event,
-        )
+        send_kwargs: Dict[str, Any] = {
+            "timeout": timeout,
+            "thinking_mode": thinking_mode,
+            "new_conversation": bool(new_conversation),
+            "conversation_id": clean_cid,
+            "cancel_event": cancel_event,
+        }
+        if on_progress is not None and hasattr(browser, "capture_debug_state"):
+            send_kwargs["on_progress"] = on_progress
+
+        result = browser.send_message(message, **send_kwargs)
         out_cid = result.get("conversation_id") or clean_cid or None
         urls = result.get("urls") or []
         text = result.get("text") or ""
@@ -325,6 +329,12 @@ class MetaAI:
     # ================================================================
     # Cleanup
     # ================================================================
+
+    def capture_debug_state(self, *, take_screenshot: bool = False) -> Dict[str, Any]:
+        """Return live browser debug info (and optional PNG bytes) if browser is running."""
+        if self._browser is None or not hasattr(self._browser, "capture_debug_state"):
+            return {"alive": False, "url": None, "title": None, "screenshot": None}
+        return self._browser.capture_debug_state(take_screenshot=take_screenshot)
 
     def close(self) -> None:
         if self._browser is not None:

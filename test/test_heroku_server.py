@@ -64,6 +64,16 @@ class FakeMetaAIClient:
         self.return_images: List[str] = []
         self._turn = 0
 
+    def capture_debug_state(self, *, take_screenshot: bool = False) -> Dict[str, Any]:
+        return {
+            "alive": not self.closed,
+            "url": "https://www.meta.ai/",
+            "title": "Meta AI",
+            "logged_in_composer": True,
+            "is_logged_out": False,
+            "screenshot": (b"\x89PNG\r\n\x1a\n" + b"\x00" * 16) if take_screenshot else None,
+        }
+
     def _get_browser(self):
         self.thread_ids.append(threading.get_ident())
         return self
@@ -424,23 +434,81 @@ class PlaywrightBackendBugFixTests(unittest.TestCase):
         with self.assertRaises(AuthenticationError):
             backend._check_auth()
 
-    def test_multiline_prompt_uses_fill_not_char_typing(self):
+    def test_multiline_prompt_uses_lexical_force_click_and_send_button(self):
         backend = PlaywrightBackend({"datr": "d", "ecto_1_sess": "e"})
         fake_el = mock.Mock()
         fake_el.is_visible.return_value = True
-        fake_el.evaluate.return_value = "textarea"
+        fake_el.evaluate.side_effect = [False, "div"]  # not in logged-out composer, tagName="div"
+
+        fake_send = mock.Mock()
+        fake_send.is_visible.return_value = True
+        fake_send.is_enabled.return_value = True
 
         fake_page = mock.Mock()
-        fake_page.query_selector.side_effect = lambda sel: fake_el if "composer-input" in sel else None
+        fake_page.query_selector_all.side_effect = lambda sel: [fake_el] if 'composer-input' in sel else []
+        fake_page.query_selector.side_effect = lambda sel: fake_send if 'composer-send-button' in sel else None
         backend._page = fake_page
 
         multiline = "[System Instructions]\nBe helpful\n\n[Latest User Message]\nHello"
         with mock.patch("metaai_api.playwright_backend.time.sleep", return_value=None):
             backend._fill_and_submit(multiline)
 
-        fake_el.fill.assert_called_once_with(multiline, timeout=5000)
+        fake_el.click.assert_called_once_with(force=True, timeout=4000)
         fake_page.keyboard.type.assert_not_called()
-        fake_page.keyboard.press.assert_called_once_with("Enter")
+        self.assertGreaterEqual(fake_page.keyboard.insert_text.call_count, 3)
+        fake_send.click.assert_called_once_with(timeout=3000)
+
+    def test_single_line_lexical_uses_force_click_and_fill(self):
+        backend = PlaywrightBackend({"datr": "d", "ecto_1_sess": "e"})
+        fake_el = mock.Mock()
+        fake_el.is_visible.return_value = True
+        fake_el.evaluate.side_effect = [False, "div"]
+
+        fake_send = mock.Mock()
+        fake_send.is_visible.return_value = True
+        fake_send.is_enabled.return_value = True
+
+        fake_page = mock.Mock()
+        fake_page.query_selector_all.side_effect = lambda sel: [fake_el] if 'composer-input' in sel else []
+        fake_page.query_selector.side_effect = lambda sel: fake_send if 'composer-send-button' in sel else None
+        backend._page = fake_page
+
+        with mock.patch("metaai_api.playwright_backend.time.sleep", return_value=None):
+            backend._fill_and_submit("Reply with just: OK")
+
+        fake_el.click.assert_called_once_with(force=True, timeout=4000)
+        fake_el.fill.assert_called_once_with("Reply with just: OK", timeout=5000)
+        fake_send.click.assert_called_once_with(timeout=3000)
+
+    def test_native_streaming_complete_returns_immediately_on_turn2(self):
+        backend = PlaywrightBackend({"datr": "d", "ecto_1_sess": "e"})
+        backend._check_auth = mock.Mock()
+        snapshots = iter([
+            {"mediaUrls": [], "assistantCount": 1, "lastText": "OK", "isGenerating": False, "isComplete": True},
+            {"mediaUrls": [], "assistantCount": 2, "lastText": "SEC", "isGenerating": True, "isComplete": False},
+            {"mediaUrls": [], "assistantCount": 2, "lastText": "SECOND", "isGenerating": False, "isComplete": True},
+        ])
+        backend._snapshot_dom = lambda: next(snapshots)
+        with mock.patch("metaai_api.playwright_backend.time.sleep", return_value=None):
+            urls, text = backend._wait_for_response(timeout=30, prev_count=1, prev_text="OK")
+        self.assertEqual(urls, [])
+        self.assertEqual(text, "SECOND")
+
+    def test_logged_out_landing_page_raises_auth_error(self):
+        backend = PlaywrightBackend({"datr": "d", "ecto_1_sess": "e"})
+        fake_page = mock.Mock()
+        fake_page.url = "https://www.meta.ai/?hatch_aymh_complete=1"
+        fake_page.evaluate.return_value = {
+            "href": fake_page.url,
+            "loggedInComposer": False,
+            "loggedOutComposer": True,
+            "loginBtnVisible": True,
+            "hasRegionBlock": False,
+            "isLoggedOut": True,
+        }
+        backend._page = fake_page
+        with self.assertRaises(AuthenticationError):
+            backend._check_auth()
 
 
 class WorkerTests(unittest.TestCase):
@@ -674,7 +742,19 @@ class FastAPIServerTests(unittest.TestCase):
                         time.sleep(0.03)
 
                     self.assertEqual(job["status"], "done")
+                    self.assertEqual(job["stage"], "done")
                     res = job["result"]
+
+                    # 5b. Live debug page + screenshot endpoints
+                    r_dbg = tc.get("/api/debug/page", headers=auth_x)
+                    self.assertEqual(r_dbg.status_code, 200)
+                    self.assertTrue(r_dbg.json()["ok"])
+                    self.assertTrue(r_dbg.json()["has_screenshot"])
+
+                    r_shot = tc.get("/api/debug/screenshot", headers=auth_x)
+                    self.assertEqual(r_shot.status_code, 200)
+                    self.assertEqual(r_shot.headers["content-type"], "image/png")
+                    self.assertTrue(r_shot.content.startswith(b"\x89PNG"))
                     self.assertIn("[thinking]", res["text"])
                     self.assertEqual(res["model"], "thinking")
                     self.assertTrue(res["conversation_id"])

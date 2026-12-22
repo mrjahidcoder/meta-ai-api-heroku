@@ -211,9 +211,12 @@ ADMIN_HTML = """<!doctype html>
     </div>
     <div class="row">
       <button type="button" class="sec" id="refresh-btn">Refresh Status</button>
+      <button type="button" class="sec" id="debug-btn">Debug Browser (DOM + Screenshot)</button>
       <button type="button" class="sec" id="reset-btn">Reset Browser</button>
       <button type="button" class="danger" id="cancel-btn">Cancel Active Job</button>
     </div>
+    <div id="debug-msg" class="msg hidden"></div>
+    <img id="debug-img" class="hidden" alt="Headless browser screenshot" style="margin-top:10px;width:100%;border-radius:8px;border:1px solid var(--line);">
   </div>
 
   <div class="card">
@@ -302,6 +305,23 @@ ADMIN_HTML = """<!doctype html>
   }
 
   $('refresh-btn').onclick = refreshHealth;
+
+  $('debug-btn').onclick = async () => {
+    show('debug-msg', 'Inspecting headless browser...');
+    const imgEl = $('debug-img');
+    imgEl.classList.add('hidden');
+    const r = await fetch('/api/debug/page', { headers: headers(false) });
+    const d = await r.json().catch(() => ({}));
+    show('debug-msg', 'HTTP ' + r.status + '\\n' + JSON.stringify(d, null, 2));
+    if (r.ok && d.has_screenshot) {
+      const sr = await fetch('/api/debug/screenshot?t=' + Date.now(), { headers: headers(false) });
+      if (sr.ok) {
+        const blob = await sr.blob();
+        imgEl.src = URL.createObjectURL(blob);
+        imgEl.classList.remove('hidden');
+      }
+    }
+  };
 
   $('reset-btn').onclick = async () => {
     const r = await fetch('/reset', { method: 'POST', headers: headers(false) });
@@ -401,7 +421,8 @@ ADMIN_HTML = """<!doctype html>
           refreshHealth();
           return;
         }
-        show('test-msg', 'Job ' + jobId + ' status: ' + (job.status || 'running') + ' (' + Math.round((i + 1) * 1.5) + 's)...');
+        const stageInfo = job.stage ? (' [' + job.stage + ']') : '';
+        show('test-msg', 'Job ' + jobId + ' status: ' + (job.status || 'running') + stageInfo + ' (' + Math.round((i + 1) * 1.5) + 's)...');
       }
       show('test-msg', 'Timed out polling job ' + jobId);
     } finally {
@@ -647,6 +668,31 @@ def create_app(
         job_id = req.job_id if req else None
         result = browser_worker.cancel_active(job_id=job_id)
         return {"ok": True, **result}
+
+    # ================================================================
+    # Live Browser Diagnostics (Protected by API Key)
+    # ================================================================
+
+    @app.get("/api/debug/page")
+    async def debug_page(
+        refresh: bool = Query(True),
+        _=Depends(verify_api_key),
+    ):
+        return await asyncio.to_thread(browser_worker.get_debug_page, refresh_if_idle=refresh)
+
+    @app.get("/api/debug/screenshot")
+    async def debug_screenshot(
+        refresh: bool = Query(False),
+        _=Depends(verify_api_key),
+    ):
+        png = await asyncio.to_thread(browser_worker.get_debug_screenshot, refresh_if_idle=refresh)
+        if not png:
+            raise HTTPException(status_code=404, detail="No browser screenshot available yet.")
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
 
     # ================================================================
     # Runtime Cookie Management (No Redeploy Needed)

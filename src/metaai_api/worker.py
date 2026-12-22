@@ -52,6 +52,7 @@ class JobRecord:
     job_id: str
     kind: str  # "chat" | "image"
     status: str = "queued"  # queued | running | done | error | cancelled
+    stage: str = "queued"
     created_at: float = field(default_factory=time.time)
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
@@ -118,6 +119,9 @@ class BrowserWorker:
         self._browser_backend: Optional[str] = None
         self._last_error: Optional[str] = None
         self._last_mode: str = self.default_mode
+        self._last_debug_info: Dict[str, Any] = {}
+        self._last_screenshot_png: Optional[bytes] = None
+        self._last_screenshot_at: Optional[float] = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -170,7 +174,19 @@ class BrowserWorker:
         with self._state_lock:
             self._browser_ready = False
 
-    def _ensure_client_on_worker(self) -> Any:
+    def _capture_debug_on_worker(self, *, take_screenshot: bool = False) -> Dict[str, Any]:
+        if self._client is None or not hasattr(self._client, "capture_debug_state"):
+            return {"alive": False, "url": None, "title": None}
+        info = self._client.capture_debug_state(take_screenshot=take_screenshot)
+        shot = info.pop("screenshot", None)
+        with self._state_lock:
+            self._last_debug_info = dict(info)
+            if shot:
+                self._last_screenshot_png = shot
+                self._last_screenshot_at = time.time()
+        return info
+
+    def _ensure_client_on_worker(self, on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None) -> Any:
         active = self.cookie_store.get_active()
         cookies = active["cookies"]
         cookie_records = active.get("cookie_records") or []
@@ -200,7 +216,10 @@ class BrowserWorker:
 
         # Ensure browser is launched (and auto-recover if dead)
         if hasattr(self._client, "_get_browser"):
-            self._client._get_browser()
+            try:
+                self._client._get_browser(on_progress=on_progress)
+            except TypeError:
+                self._client._get_browser()
         with self._state_lock:
             self._browser_ready = True
             self._browser_backend = getattr(self._client, "backend_name", None) or "playwright"
@@ -292,12 +311,19 @@ class BrowserWorker:
 
         with self._state_lock:
             job.status = "running"
+            job.stage = "initializing"
             job.started_at = time.time()
             self._worker_busy = True
             self._active_job_id = job.job_id
 
+        def _on_progress(stage_text: str, debug_dict: Optional[Dict[str, Any]] = None) -> None:
+            with self._state_lock:
+                job.stage = str(stage_text or "running")
+                if isinstance(debug_dict, dict):
+                    self._last_debug_info = dict(debug_dict)
+
         try:
-            client = self._ensure_client_on_worker()
+            client = self._ensure_client_on_worker(on_progress=_on_progress)
             active_cookies = self.cookie_store.get_active()["cookies"]
             prompt = str(payload.get("prompt") or "").strip()
             new_chat = bool(payload.get("new_chat", False))
@@ -317,6 +343,7 @@ class BrowserWorker:
                 thinking_mode = effective_mode == "thinking"
 
             if job.kind == "image":
+                _on_progress("generating_image")
                 res = client.generate_image_new(
                     prompt,
                     orientation=payload.get("orientation") or "VERTICAL",
@@ -337,6 +364,7 @@ class BrowserWorker:
                     timeout=timeout_sec,
                     thinking_mode=thinking_mode,
                     cancel_event=job.cancel_event,
+                    on_progress=_on_progress,
                 )
                 raw_text = str(res.get("message") or res.get("text") or "").strip()
                 raw_urls = list(res.get("image_urls") or res.get("urls") or [])
@@ -359,32 +387,41 @@ class BrowserWorker:
                     "image_count": len(blobs) if blobs else len(raw_urls),
                     "elapsed_seconds": round(time.time() - (job.started_at or job.created_at), 2),
                 }
+                job.stage = "done"
                 job.status = "done"
                 job.finished_at = time.time()
         except AuthenticationError as exc:
+            self._capture_debug_on_worker(take_screenshot=True)
             self._close_client_on_worker()
             with self._state_lock:
                 self._last_error = str(exc)
+                job.stage = "auth_error"
                 job.status = "error"
                 job.error = str(exc)
                 job.error_code = 401
                 job.finished_at = time.time()
         except CancelledError as exc:
+            self._capture_debug_on_worker(take_screenshot=True)
             with self._state_lock:
+                job.stage = "cancelled"
                 job.status = "cancelled"
                 job.error = str(exc)
                 job.error_code = 499
                 job.finished_at = time.time()
         except MetaAITimeoutError as exc:
+            self._capture_debug_on_worker(take_screenshot=True)
             with self._state_lock:
                 self._last_error = str(exc)
+                job.stage = "timeout"
                 job.status = "error"
                 job.error = str(exc)
                 job.error_code = 504
                 job.finished_at = time.time()
         except GenerationError as exc:
+            self._capture_debug_on_worker(take_screenshot=True)
             with self._state_lock:
                 self._last_error = str(exc)
+                job.stage = "generation_error"
                 job.status = "error"
                 job.error = str(exc)
                 job.error_code = 502
@@ -392,17 +429,19 @@ class BrowserWorker:
         except BrowserNotInstalledError as exc:
             with self._state_lock:
                 self._last_error = str(exc)
+                job.stage = "browser_missing"
                 job.status = "error"
                 job.error = str(exc)
                 job.error_code = 500
                 job.finished_at = time.time()
         except Exception as exc:
             logger.exception("[worker] Unexpected job failure: %s", exc)
-            # Recycle dead browser session if Chromium crashed
+            self._capture_debug_on_worker(take_screenshot=True)
             if self._client is not None and hasattr(self._client, "is_browser_ready") and not self._client.is_browser_ready():
                 self._close_client_on_worker()
             with self._state_lock:
                 self._last_error = str(exc)
+                job.stage = "error"
                 job.status = "error"
                 job.error = str(exc)
                 job.error_code = 500
@@ -543,6 +582,7 @@ class BrowserWorker:
                 "job_id": rec.job_id,
                 "kind": rec.kind,
                 "status": public_status,
+                "stage": rec.stage,
                 "cancelled": is_cancelled,
                 "created_at": rec.created_at,
                 "started_at": rec.started_at,
@@ -604,6 +644,56 @@ class BrowserWorker:
                     "image_count": len(rec.image_blobs),
                 })
             return out
+
+    def get_debug_page(self, *, refresh_if_idle: bool = True) -> Dict[str, Any]:
+        """Return live browser diagnostic info (non-blocking if worker is busy)."""
+        with self._state_lock:
+            busy = self._worker_busy
+            cached_info = dict(self._last_debug_info)
+            active_id = self._active_job_id
+            active_stage = self._jobs[active_id].stage if (active_id and active_id in self._jobs) else None
+            has_shot = bool(self._last_screenshot_png)
+            shot_at = self._last_screenshot_at
+            last_err = self._last_error
+            ready = self._browser_ready
+
+        if not busy and refresh_if_idle and ready:
+            try:
+                live = self.run_control(lambda: self._capture_debug_on_worker(take_screenshot=True), timeout=12.0)
+                cached_info = live
+                with self._state_lock:
+                    has_shot = bool(self._last_screenshot_png)
+                    shot_at = self._last_screenshot_at
+            except Exception as exc:
+                cached_info["refresh_error"] = str(exc)
+
+        return {
+            "ok": True,
+            "worker_busy": busy,
+            "browser_ready": ready,
+            "active_job_id": active_id,
+            "active_stage": active_stage,
+            "has_screenshot": has_shot,
+            "screenshot_at": shot_at,
+            "last_error": last_err,
+            "page": cached_info,
+        }
+
+    def get_debug_screenshot(self, *, refresh_if_idle: bool = True) -> Optional[bytes]:
+        """Return latest PNG screenshot of the headless browser (or capture fresh when idle)."""
+        with self._state_lock:
+            busy = self._worker_busy
+            ready = self._browser_ready
+            cached = self._last_screenshot_png
+
+        if not busy and refresh_if_idle and ready:
+            try:
+                self.run_control(lambda: self._capture_debug_on_worker(take_screenshot=True), timeout=12.0)
+                with self._state_lock:
+                    cached = self._last_screenshot_png
+            except Exception:
+                pass
+        return cached
 
     def get_health(self) -> Dict[str, Any]:
         cookie_status = self.cookie_store.get_public_status()

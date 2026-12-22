@@ -34,10 +34,14 @@ SNAPSHOT_JS_INLINE = (
     "  const urls = Array.from(document.querySelectorAll('img[src],video[src],source[src],a[href]'))"
     "    .map(e => e.src || e.href || '')"
     "    .filter(s => s && (s.includes('fbcdn') || s.includes('scontent') || s.includes('metaaiusercontent')));"
-    "  const msgs = document.querySelectorAll('[class*=\"assistant-message\"],[data-testid*=\"assistant-message\"]');"
-    "  const lastText = msgs.length ? (msgs[msgs.length - 1].textContent || '').trim() : '';"
-    "  const stopBtn = document.querySelector('button[aria-label*=\"Stop\" i], button[data-testid*=\"stop\" i]');"
-    "  return { mediaUrls: Array.from(new Set(urls)), assistantCount: msgs.length, lastText, isGenerating: Boolean(stopBtn && stopBtn.offsetParent !== null) };"
+    "  const msgs = document.querySelectorAll('[data-testid=\"assistant-message\"], [class*=\"assistant-message\"]');"
+    "  const last = msgs.length ? msgs[msgs.length - 1] : null;"
+    "  const md = last ? last.querySelector('.markdown-content, .prose') : null;"
+    "  const lastText = last ? ((md ? (md.innerText || md.textContent) : (last.innerText || last.textContent)) || '').trim() : '';"
+    "  const feed = document.querySelector('div[role=\"feed\"][aria-label=\"Conversation messages\"]');"
+    "  const feedBusy = feed ? feed.getAttribute('aria-busy') === 'true' : false;"
+    "  const done = last ? (last.getAttribute('data-streaming-complete') === 'true' || last.getAttribute('data-streaming-state') === 'DONE') : false;"
+    "  return { mediaUrls: Array.from(new Set(urls)), assistantCount: msgs.length, lastText, isGenerating: feedBusy || (last ? last.getAttribute('data-streaming-complete') === 'false' : false), isComplete: done };"
     "})()"
 )
 
@@ -219,18 +223,19 @@ class BrowserBackend:
         try:
             self._run(
                 "eval",
-                "Array.from(document.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Instant' || b.textContent?.trim() === 'Thinking')?.click()",
+                "document.querySelector('button[data-testid=\"composer-mode-dropdown-button\"]')?.click()",
                 json_output=True,
                 timeout=10,
             )
-            time.sleep(0.8)
+            time.sleep(0.6)
+            opt = "composer-mode-option-think_hard" if mode_name == "Thinking" else "composer-mode-option-think_fast"
             self._run(
                 "eval",
-                f"Array.from(document.querySelectorAll('[role=menuitemcheckbox]')).find(e => e.textContent?.includes('{mode_name}'))?.click()",
+                f"(document.querySelector('[data-testid=\"{opt}\"]') || Array.from(document.querySelectorAll('[role=menuitemcheckbox]')).find(e => e.textContent?.includes('{mode_name}')))?.click()",
                 json_output=True,
                 timeout=10,
             )
-            time.sleep(0.8)
+            time.sleep(0.6)
             self._current_mode = mode_name
         except Exception:
             pass
