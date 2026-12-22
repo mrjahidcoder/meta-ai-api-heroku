@@ -1,54 +1,100 @@
-# Lean pure-Python Playwright + Chromium image for Heroku & Docker (no Node.js required)
-FROM python:3.11-slim-bookworm
+FROM debian:bookworm-slim
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    DEBIAN_FRONTEND=noninteractive \
-    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+LABEL description="Ultra Low-RAM Google Chrome + Xtigervnc + Openbox + noVNC + FastAPI Pure-CDP Meta AI API for Heroku"
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+ENV DISPLAY=:0 \
+    PORT=8080 \
+    NOVNC_PORT=6080 \
+    CDP_PORT=9222 \
+    HOME=/tmp \
+    TMPDIR=/tmp \
     XDG_CONFIG_HOME=/tmp/.config \
     XDG_CACHE_HOME=/tmp/.cache \
-    META_AI_HEADED=false \
-    META_AI_BROWSER_BACKEND=playwright \
-    META_AI_DEFAULT_MODE=instant \
-    META_AI_TIMEOUT_SECONDS=120 \
-    DATA_DIR=/tmp/metaai-data \
-    HOST=0.0.0.0 \
-    PORT=8000
+    XDG_RUNTIME_DIR=/tmp/.run \
+    NO_AT_BRIDGE=1 \
+    MALLOC_ARENA_MAX=2 \
+    VNC_TITLE="Meta AI Chrome" \
+    VNC_RESOLUTION="1024x600" \
+    VNC_SHARED=0 \
+    VNC_FRAMERATE=5 \
+    MEMORY_LIMIT_MB=600 \
+    CHROME_JS_MAX_MB=256 \
+    CHROME_LOW_END_MODE=0 \
+    CHROME_RENDERER_LIMIT=1 \
+    CHROME_DISABLE_EXTENSIONS=1 \
+    CHROME_ENABLE_SYNC=0 \
+    CHROME_START_URL="https://www.meta.ai/" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    LC_ALL=C.UTF-8 \
+    LANG=C.UTF-8 \
+    TZ=UTC
 
-WORKDIR /app
-
-# Install Python dependencies first for better Docker layer caching
-COPY requirements.txt pyproject.toml ./
-RUN pip install --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
-
-# Install libatomic1 first (required by Playwright's bundled Node driver),
-# then install Chromium + Linux shared libraries into a world-readable path.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends libatomic1 ca-certificates && \
-    playwright install --with-deps chromium && \
-    chmod -R a+rX /ms-playwright && \
-    rm -rf /var/lib/apt/lists/*
+    apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      tzdata \
+      wget \
+      gnupg \
+      tigervnc-standalone-server \
+      tigervnc-tools \
+      openbox \
+      xclip \
+      python3-pip \
+      python3-venv \
+      python3-websockify \
+      xfonts-base \
+      x11-xkb-utils \
+      xkb-data \
+      libatomic1 \
+      libu2f-udev \
+      xdg-utils \
+      fonts-liberation \
+      fonts-dejavu-core \
+      fonts-lohit-beng-bengali && \
+    mkdir -p /usr/share/keyrings && \
+    wget -qO- https://dl.google.com/linux/linux_signing_key.pub | \
+      gpg --batch --yes --dearmor -o /usr/share/keyrings/google-chrome.gpg && \
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
+      > /etc/apt/sources.list.d/google-chrome.list && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends google-chrome-stable && \
+    rm -f /etc/apt/sources.list.d/google-chrome.list /usr/share/keyrings/google-chrome.gpg && \
+    ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime && \
+    echo "${TZ}" > /etc/timezone && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* && \
+    (command -v Xtigervnc >/dev/null || command -v Xvnc >/dev/null) && \
+    (command -v vncpasswd >/dev/null || command -v tigervncpasswd >/dev/null) && \
+    command -v google-chrome-stable >/dev/null && \
+    google-chrome-stable --version && \
+    if ldd /opt/google/chrome/chrome | grep "not found"; then \
+      echo "ERROR: Missing shared libraries for Google Chrome." >&2; \
+      exit 1; \
+    fi && \
+    command -v xclip >/dev/null && \
+    command -v openbox >/dev/null && \
+    useradd -m -u 1001 -s /bin/bash appuser
 
-# Copy source and install package
-COPY src ./src
-COPY README.md LICENSE MANIFEST.in ./
-RUN pip install --no-cache-dir --no-deps . && \
-    python -c "import metaai_api.api_server; print('metaai_api import OK')"
+COPY requirements.txt /app/requirements.txt
+RUN python3 -m venv /opt/venv && \
+    /opt/venv/bin/pip install --no-cache-dir --upgrade pip && \
+    /opt/venv/bin/pip install --no-cache-dir -r /app/requirements.txt && \
+    chmod -R a+rX /opt/venv
 
-# Run as non-root user (also writable by Heroku's dynamic random UIDs)
-RUN useradd -m -u 10001 metaai && \
-    mkdir -p /tmp/metaai-data /tmp/.config /tmp/.cache /data && \
-    chown -R metaai:metaai /app /tmp/metaai-data /tmp/.config /tmp/.cache /data && \
-    chmod 1777 /tmp/metaai-data /tmp/.config /tmp/.cache /data
+COPY rootfs/ /
+COPY app/ /app/
 
-USER metaai
+RUN sed -i 's/\r$//' /entrypoint.sh /novnc-proxy.py && \
+    chmod 0755 /entrypoint.sh /novnc-proxy.py && \
+    chmod -R a+rX /opt/novnc /etc/opt/chrome /app && \
+    python3 -m py_compile /novnc-proxy.py /app/session_store.py /app/profile_sync.py /app/metaai_client.py /app/server.py && \
+    rm -rf /__pycache__ /app/__pycache__ && \
+    python3 -c "from websockify.websocketproxy import ProxyRequestHandler, WebSocketProxy"
 
-EXPOSE 8000
+USER 1001
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.getenv('PORT', '8000') + '/health', timeout=4)" || exit 1
-
-# Dynamic $PORT support for Heroku; exec forwards SIGTERM directly to uvicorn; strictly --workers 1
-CMD ["sh", "-c", "exec uvicorn metaai_api.api_server:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
+ENTRYPOINT ["/entrypoint.sh"]

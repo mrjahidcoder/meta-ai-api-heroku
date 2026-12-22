@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Meta AI noVNC API — Reference Chatbot</title>
+<style>
+  :root { --bg:#0b141a; --card:#111b21; --line:#233138; --text:#e9edef; --muted:#8696a0; --accent:#00a884; --danger:#f15c6d; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); min-height:100vh; display:flex; flex-direction:column; }
+  header { padding:12px 16px; background:var(--card); border-bottom:1px solid var(--line); display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  header input, header select { background:#0d171d; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px 10px; font:inherit; font-size:13px; }
+  header button, .composer button { border:0; border-radius:8px; padding:8px 14px; font:inherit; font-size:13px; font-weight:600; cursor:pointer; background:var(--accent); color:#041d17; }
+  header button.sec { background:#202c33; color:var(--text); border:1px solid var(--line); }
+  #chat { flex:1; max-width:900px; width:100%; margin:0 auto; padding:16px; display:flex; flex-direction:column; gap:12px; }
+  .msg { padding:12px 14px; border-radius:12px; max-width:85%; white-space:pre-wrap; word-break:break-word; line-height:1.45; }
+  .msg.user { align-self:flex-end; background:#005c4b; }
+  .msg.ai { align-self:flex-start; background:var(--card); border:1px solid var(--line); }
+  .msg img { display:block; max-width:100%; border-radius:8px; margin-top:10px; border:1px solid var(--line); }
+  .meta { font-size:11px; color:var(--muted); margin-top:6px; }
+  .composer { position:sticky; bottom:0; background:var(--card); border-top:1px solid var(--line); padding:12px 16px; }
+  .composer-inner { max-width:900px; margin:0 auto; display:flex; gap:8px; align-items:center; }
+  .composer textarea { flex:1; background:#0d171d; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:10px 12px; font:inherit; font-size:14px; resize:none; min-height:44px; max-height:140px; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Meta AI Chat</strong>
+  <input id="base-url" placeholder="https://your-app.herokuapp.com" style="min-width:230px;">
+  <input id="api-key" type="password" placeholder="API Key (X-API-Key)" style="min-width:160px;">
+  <select id="mode">
+    <option value="instant">instant</option>
+    <option value="thinking">thinking</option>
+  </select>
+  <button type="button" class="sec" id="new-chat-btn">New Chat</button>
+  <span id="thread-label" style="font-size:12px;color:var(--muted);">Thread: new</span>
+</header>
+<main id="chat"></main>
+<div class="composer">
+  <div class="composer-inner">
+    <textarea id="prompt" rows="1" placeholder="Ask Meta AI anything or ask to draw an image..."></textarea>
+    <button type="button" id="send-btn">Send</button>
+  </div>
+</div>
+<script>
+(function(){
+  const $ = id => document.getElementById(id);
+  let convId = null;
+  let hasTurn = false;
+
+  $('base-url').value = localStorage.getItem('metaai_base_url') || (location.protocol.startsWith('http') ? location.origin : '');
+  $('api-key').value = sessionStorage.getItem('metaai_api_key') || '';
+  $('base-url').oninput = () => localStorage.setItem('metaai_base_url', $('base-url').value.trim().replace(/\/+$/, ''));
+  $('api-key').oninput = () => sessionStorage.setItem('metaai_api_key', $('api-key').value.trim());
+
+  $('new-chat-btn').onclick = () => {
+    convId = null;
+    hasTurn = false;
+    $('chat').innerHTML = '';
+    $('thread-label').textContent = 'Thread: new';
+  };
+
+  function addBubble(role, text) {
+    const div = document.createElement('div');
+    div.className = 'msg ' + role;
+    div.textContent = text;
+    $('chat').appendChild(div);
+    div.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    return div;
+  }
+
+  async function send() {
+    const base = $('base-url').value.trim().replace(/\/+$/, '');
+    const key = $('api-key').value.trim();
+    const prompt = $('prompt').value.trim();
+    if (!base || !prompt) return;
+    $('prompt').value = '';
+    $('send-btn').disabled = true;
+
+    addBubble('user', prompt);
+    const aiDiv = addBubble('ai', 'Queued...');
+    const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+    if (key) headers['X-API-Key'] = key;
+
+    try {
+      const startRes = await fetch(base + '/api/chat/start', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          prompt,
+          model: $('mode').value,
+          new_chat: !hasTurn,
+          chat_url: convId,
+          include_images: true,
+          image_format: 'jpeg',
+        }),
+      });
+      const startData = await startRes.json().catch(() => ({}));
+      if (!startRes.ok || !startData.job_id) {
+        aiDiv.textContent = 'Error (HTTP ' + startRes.status + '): ' + (startData.detail || JSON.stringify(startData));
+        return;
+      }
+
+      for (let i = 0; i < 180; i++) {
+        await new Promise(r => setTimeout(r, 1200));
+        const pr = await fetch(base + '/api/chat/jobs/' + encodeURIComponent(startData.job_id) + '?exclude_base64=true', { headers });
+        const job = await pr.json().catch(() => ({}));
+        if (job.partial_text) aiDiv.textContent = job.partial_text;
+        else aiDiv.textContent = 'Working [' + (job.phase || job.status) + ']...';
+
+        if (job.status === 'done') {
+          const res = job.result || {};
+          hasTurn = true;
+          if (res.conversation_id) {
+            convId = res.conversation_id;
+            $('thread-label').textContent = 'Thread: ' + convId.slice(0, 12) + '…';
+          }
+          aiDiv.textContent = res.text || (res.images && res.images.length ? '' : '[Empty reply]');
+          if (Array.isArray(res.images)) {
+            for (const im of res.images) {
+              if (!im || !im.url || im.evicted) continue;
+              const ir = await fetch(base + im.url, { headers });
+              if (ir.ok) {
+                const img = document.createElement('img');
+                img.src = URL.createObjectURL(await ir.blob());
+                aiDiv.appendChild(img);
+              }
+            }
+          }
+          const meta = document.createElement('div');
+          meta.className = 'meta';
+          meta.textContent = (res.model || $('mode').value) + ' • ' + (job.elapsed_sec || 0) + 's';
+          aiDiv.appendChild(meta);
+          return;
+        }
+        if (job.status === 'error') {
+          aiDiv.textContent = 'Error: ' + (job.error || 'Unknown error');
+          return;
+        }
+      }
+      aiDiv.textContent = 'Timed out waiting for Meta AI.';
+    } finally {
+      $('send-btn').disabled = false;
+    }
+  }
+
+  $('send-btn').onclick = send;
+  $('prompt').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      send();
+    }
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,56 +1,122 @@
 {
-  "name": "Meta AI API Server (Heroku)",
-  "description": "Heroku-ready async REST API & single-worker Playwright server for Meta AI with Cookie-Editor JSON array support, multi-conversation switching, image forwarding, runtime cookie updates (PostgreSQL-backed), and drop-in compatibility with whatsapp-ai-agent-heroku.",
+  "name": "metaai-novnc-api",
+  "description": "Ultra low-RAM Google Chrome via Xtigervnc + Openbox + noVNC + pure-Python FastAPI CDP API for Meta AI (chat, image generation, multi-conversation switching) with automatic Heroku Postgres encrypted session & Chrome profile persistence.",
+  "stack": "container",
+  "success_url": "/health",
   "keywords": [
+    "fastapi",
+    "chrome",
+    "novnc",
+    "tigervnc",
+    "cdp",
+    "postgres",
+    "low-ram",
     "meta-ai",
     "metaai",
-    "playwright",
-    "fastapi",
-    "heroku",
-    "docker",
-    "whatsapp-ai"
+    "heroku"
   ],
-  "success_url": "/",
-  "stack": "container",
-  "env": {
-    "API_KEY": {
-      "description": "Auto-generated secret for X-API-Key / Authorization: Bearer authentication.",
-      "generator": "secret"
-    },
-    "META_AI_COOKIES_JSON": {
-      "description": "Optional at deploy time: Paste your full Cookie-Editor JSON array from https://www.meta.ai/ (e.g. [{\"domain\":\".meta.ai\",\"name\":\"datr\",...}, ...]). You can also paste or upload it anytime after deploy at / or via POST /cookies.",
-      "required": false
-    },
-    "META_AI_DATR": {
-      "description": "Optional alternative to META_AI_COOKIES_JSON: Meta AI 'datr' cookie.",
-      "required": false
-    },
-    "META_AI_ECTO_1_SESS": {
-      "description": "Optional alternative to META_AI_COOKIES_JSON: Meta AI 'ecto_1_sess' cookie.",
-      "required": false
-    },
-    "META_AI_ABRA_SESS": {
-      "description": "Optional: Meta AI 'abra_sess' cookie (required in some regions).",
-      "required": false
-    },
-    "META_AI_DEFAULT_MODE": {
-      "description": "Default Meta AI response mode: 'instant' (fast) or 'thinking' (deeper reasoning).",
-      "value": "instant",
-      "required": false
-    },
-    "META_AI_TIMEOUT_SECONDS": {
-      "description": "Default max seconds per Meta AI generation job (30-600).",
-      "value": "120",
-      "required": false
-    },
-    "DATA_DIR": {
-      "description": "Writable ephemeral directory on Heroku (runtime cookie updates are persisted in PostgreSQL via DATABASE_URL).",
-      "value": "/tmp/metaai-data"
-    }
-  },
   "addons": [
     {
       "plan": "heroku-postgresql:essential-0"
     }
-  ]
+  ],
+  "env": {
+    "API_KEY": {
+      "description": "Auto-generated secret for X-API-Key/Bearer auth on /chat, /api/chat/*, /debug, /screenshot, /reset, /cookies, and /api/session/*.",
+      "generator": "secret"
+    },
+    "SESSION_SECRET": {
+      "description": "Auto-generated dedicated Fernet encryption key for cookies & Chrome profile stored in Heroku Postgres (so rotating API_KEY keeps you logged in).",
+      "generator": "secret"
+    },
+    "VNC_PASS": {
+      "description": "STRONGLY RECOMMENDED: 4+ chars (no spaces; first 8 chars used) to protect noVNC desktop and clipboard access.",
+      "required": false
+    },
+    "VNC_RESOLUTION": {
+      "description": "Screen resolution WxH (1024x600 recommended for Meta AI desktop layout + low RAM on 512 MB Basic dynos; use 800x600 for lowest RAM or 1280x720 on larger dynos).",
+      "value": "1024x600",
+      "required": false
+    },
+    "VNC_FRAMERATE": {
+      "description": "VNC frame rate (1 for lowest CPU/RAM, 5 recommended for login, 15 default, max 60).",
+      "value": "5",
+      "required": false
+    },
+    "CHROME_START_URL": {
+      "description": "Initial URL opened in Google Chrome (https://www.meta.ai/).",
+      "value": "https://www.meta.ai/",
+      "required": false
+    },
+    "META_AI_DEFAULT_MODE": {
+      "description": "Default Meta AI mode when model is omitted: 'instant' (fast) or 'thinking' (deeper reasoning).",
+      "value": "instant",
+      "required": false
+    },
+    "MEMORY_LIMIT_MB": {
+      "description": "Auto-restart Chrome if dyno RSS+swap hits this MB (600 for 512 MB Basic dyno, 1700 for Standard-2X, 0 to disable).",
+      "value": "600",
+      "required": false
+    },
+    "CHROME_JS_MAX_MB": {
+      "description": "V8 heap cap per renderer in MB (256 avoids SIGTRAP crashes on 512 MB dynos; use 384+ on 1 GB Standard-2X).",
+      "value": "256",
+      "required": false
+    },
+    "CHROME_LOW_END_MODE": {
+      "description": "Set '1' to pass --enable-low-end-device-mode (off by default to avoid aggressive GC crashes).",
+      "value": "0",
+      "required": false
+    },
+    "CHROME_RENDERER_LIMIT": {
+      "description": "Max Chrome renderer processes (1 recommended for low RAM).",
+      "value": "1",
+      "required": false
+    },
+    "VNC_TITLE": {
+      "description": "Title shown in the noVNC header and browser tab.",
+      "value": "Meta AI API",
+      "required": false
+    },
+    "SESSION_SYNC_INTERVAL_SEC": {
+      "description": "Seconds between automatic encrypted cookie sync checks (minimum 10).",
+      "value": "15",
+      "required": false
+    },
+    "CORS_ALLOW_ORIGINS": {
+      "description": "Allowed CORS origins for client-side API calls ('*' allows any site; or comma-separated URLs; set 'off' to disable).",
+      "value": "*",
+      "required": false
+    },
+    "META_AI_COOKIES_JSON": {
+      "description": "Optional seed: Cookie-Editor JSON array from https://www.meta.ai/ (not needed if you log in directly via noVNC).",
+      "required": false
+    },
+    "UPSTASH_REDIS_REST_URL": {
+      "description": "Optional fallback (only used if DATABASE_URL is not attached): Upstash Redis REST URL.",
+      "required": false
+    },
+    "UPSTASH_REDIS_REST_TOKEN": {
+      "description": "Optional fallback: Upstash Redis REST bearer token.",
+      "required": false
+    },
+    "SESSION_STORE_URL": {
+      "description": "Optional fallback: generic HTTPS GET/PUT endpoint for encrypted session persistence.",
+      "required": false
+    },
+    "SESSION_STORE_TOKEN": {
+      "description": "Optional Bearer token for SESSION_STORE_URL.",
+      "required": false
+    },
+    "SESSION_BACKUP_ENC": {
+      "description": "Optional fallback: one-time encrypted boot seed blob from GET /api/session/export.",
+      "required": false
+    }
+  },
+  "formation": {
+    "web": {
+      "quantity": 1,
+      "size": "basic"
+    }
+  }
 }
