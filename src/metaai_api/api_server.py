@@ -264,6 +264,7 @@ ADMIN_HTML = """<!doctype html>
       <button type="button" id="run-test-btn">Run Async Test</button>
     </div>
     <div id="test-msg" class="msg hidden"></div>
+    <div id="test-images" class="grid hidden"></div>
   </div>
 </div>
 <script>
@@ -393,6 +394,9 @@ ADMIN_HTML = """<!doctype html>
   $('run-test-btn').onclick = async () => {
     const btn = $('run-test-btn');
     btn.disabled = true;
+    const imgBox = $('test-images');
+    imgBox.innerHTML = '';
+    imgBox.classList.add('hidden');
     show('test-msg', 'Submitting async job...');
     try {
       const startRes = await fetch('/api/chat/start', {
@@ -402,7 +406,8 @@ ADMIN_HTML = """<!doctype html>
           prompt: $('test-prompt').value.trim() || 'Hi',
           new_chat: true,
           model: $('test-mode').value,
-          include_images: true
+          include_images: true,
+          image_format: 'jpeg'
         })
       });
       const startData = await startRes.json().catch(() => ({}));
@@ -418,6 +423,21 @@ ADMIN_HTML = """<!doctype html>
         const job = await pollRes.json().catch(() => ({}));
         if (job.status === 'done' || job.status === 'error' || job.status === 'cancelled') {
           show('test-msg', JSON.stringify(job, null, 2));
+          if (job.status === 'done' && job.result && Array.isArray(job.result.images) && job.result.images.length) {
+            for (const im of job.result.images) {
+              if (!im || im.evicted || !im.url) continue;
+              const ir = await fetch(im.url, { headers: headers(false) });
+              if (ir.ok) {
+                const blob = await ir.blob();
+                const el = document.createElement('img');
+                el.src = URL.createObjectURL(blob);
+                el.alt = 'Generated Meta AI image';
+                el.style.cssText = 'width:100%;border-radius:8px;border:1px solid var(--line);';
+                imgBox.appendChild(el);
+              }
+            }
+            if (imgBox.children.length) imgBox.classList.remove('hidden');
+          }
           refreshHealth();
           return;
         }

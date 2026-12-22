@@ -76,15 +76,27 @@ NEW_CHAT_SELECTORS = (
 
 SNAPSHOT_JS = r"""
 () => {
-    const mediaUrls = [];
-    const seen = new Set();
-    for (const el of document.querySelectorAll('img[src], video[src], source[src], a[href]')) {
-        const src = el.getAttribute('src') || el.getAttribute('href') || '';
-        if (src && (src.includes('fbcdn') || src.includes('scontent') || src.includes('metaaiusercontent')) && !seen.has(src)) {
-            seen.add(src);
-            mediaUrls.push(src);
+    const collectUrls = (root, requireLarge) => {
+        const out = [];
+        const seen = new Set();
+        if (!root) return out;
+        for (const el of root.querySelectorAll('img[src], video[src], source[src], a[href]')) {
+            if (el.closest('nav, [data-slot="sidebar"]')) continue;
+            const src = el.getAttribute('src') || el.getAttribute('href') || '';
+            if (!src || !(src.includes('fbcdn') || src.includes('scontent') || src.includes('metaaiusercontent'))) continue;
+            if (requireLarge && el.tagName === 'IMG') {
+                const w = el.naturalWidth || el.clientWidth || 0;
+                const h = el.naturalHeight || el.clientHeight || 0;
+                if ((w > 0 && w < 80) && (h > 0 && h < 80)) continue;
+            }
+            if (!seen.has(src)) {
+                seen.add(src);
+                out.push(src);
+            }
         }
-    }
+        return out;
+    };
+    const mediaUrls = collectUrls(document, true);
 
     const extractReplyText = (el) => {
         if (!el) return '';
@@ -158,7 +170,29 @@ SNAPSHOT_JS = r"""
         }
     }
 
-    const lastText = msgs.length > 0 ? extractReplyText(msgs[msgs.length - 1]) : '';
+    const lastEl = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+    const lastText = lastEl ? extractReplyText(lastEl) : '';
+    const lastMediaUrls = lastEl ? collectUrls(lastEl, true) : [];
+    const isMediaImg = (img) => {
+        const src = img.getAttribute('src') || '';
+        if (src.startsWith('blob:') || src.startsWith('data:image/')) return true;
+        if (src.includes('fbcdn') || src.includes('scontent') || src.includes('metaaiusercontent')) {
+            const w = img.naturalWidth || img.clientWidth || 0;
+            const h = img.naturalHeight || img.clientHeight || 0;
+            return !((w > 0 && w < 80) && (h > 0 && h < 80));
+        }
+        return false;
+    };
+    const hasPendingImage = Boolean(
+        lastEl && (
+            lastEl.querySelector('[role="progressbar"], [data-testid*="image-loading"], [data-testid*="imagine-loading"]') ||
+            Array.from(lastEl.querySelectorAll('img')).some(img => {
+                const src = img.getAttribute('src') || '';
+                if (src.startsWith('blob:') || src.startsWith('data:image/')) return true;
+                return isMediaImg(img) && (!img.complete || img.naturalWidth === 0);
+            })
+        )
+    );
 
     // Fallback main-pane text diff if Meta AI ever renames assistant attributes
     let mainText = '';
@@ -185,6 +219,8 @@ SNAPSHOT_JS = r"""
         url: window.location ? window.location.href : '',
         title: document.title || '',
         mediaUrls,
+        lastMediaUrls,
+        hasPendingImage,
         assistantCount: msgs.length,
         matchedSelector,
         lastText,
@@ -555,7 +591,7 @@ class PlaywrightBackend:
         return ""
 
     def open_conversation(self, conversation_id: str) -> None:
-        """Navigate directly to a specific Meta AI conversation thread."""
+        """Navigate directly to a specific Meta AI conversation thread and wait for history to hydrate."""
         cid = extract_conversation_id(conversation_id)
         if not cid:
             raise ConnectionError("Invalid Meta AI conversation_id.")
@@ -571,7 +607,18 @@ class PlaywrightBackend:
         self._wait_for_composer(timeout_ms=10000)
         self._dismiss_overlays()
         self._check_auth()
-        time.sleep(1.0)
+
+        # Wait up to 6s for existing thread messages & media to hydrate so Turn 2+
+        # baseline snapshot captures all previous messages/URLs accurately.
+        hydrate_deadline = time.time() + 6.0
+        saw_msgs = False
+        while time.time() < hydrate_deadline:
+            snap = self._snapshot_dom()
+            if int(snap.get("assistantCount") or 0) > 0:
+                saw_msgs = True
+                break
+            time.sleep(0.35)
+        time.sleep(0.8 if saw_msgs else 1.0)
 
     def new_chat(self) -> None:
         """Start a fresh Meta AI conversation and guarantee isolation from prior thread."""
@@ -782,6 +829,7 @@ class PlaywrightBackend:
         urls: Set[str] = set()
         last_text = ""
         text_stable_count = 0
+        pending_img_since: Optional[float] = None
         start = time.time()
         existing = existing_urls or set()
         poll_idx = 0
@@ -817,30 +865,67 @@ class PlaywrightBackend:
                     },
                 )
 
-            # 1. Collect strictly NEW generated media URLs
-            for src in snap.get("mediaUrls") or []:
-                if isinstance(src, str) and src not in existing and is_media_url(src):
-                    urls.add(src)
+            # 1. Collect strictly NEW generated media URLs (prioritizing images inside the latest assistant bubble)
+            new_bubble_urls = [
+                src for src in (snap.get("lastMediaUrls") or [])
+                if isinstance(src, str) and src not in existing and is_media_url(src)
+            ]
+            new_page_urls = [
+                src for src in (snap.get("mediaUrls") or [])
+                if isinstance(src, str) and src not in existing and is_media_url(src)
+            ]
+            for src in (new_bubble_urls or new_page_urls):
+                urls.add(src)
 
             if urls:
-                grace_end = min(start + timeout, time.time() + 2.5)
+                # Wait briefly for sibling images (e.g. 2-4 image grid) AND accompanying caption text to finish
+                grace_end = min(start + timeout, time.time() + 6.0)
+                min_wait = time.time() + 1.8
                 while time.time() < grace_end:
                     if cancel_event and cancel_event.is_set():
                         raise CancelledError("Request cancelled while collecting generated images.")
                     time.sleep(0.7)
                     snap2 = self._snapshot_dom()
-                    for src in snap2.get("mediaUrls") or []:
-                        if isinstance(src, str) and src not in existing and is_media_url(src):
-                            urls.add(src)
+                    b2 = [
+                        src for src in (snap2.get("lastMediaUrls") or [])
+                        if isinstance(src, str) and src not in existing and is_media_url(src)
+                    ]
+                    p2 = [
+                        src for src in (snap2.get("mediaUrls") or [])
+                        if isinstance(src, str) and src not in existing and is_media_url(src)
+                    ]
+                    for src in (b2 or p2):
+                        urls.add(src)
+                    if time.time() >= min_wait and not bool(snap2.get("isGenerating")) and not bool(snap2.get("hasPendingImage")):
+                        if bool(snap2.get("isComplete")) or self._extract_new_text(snap2, prev_count, prev_text, prev_main, prompt):
+                            break
                 final_snap = self._snapshot_dom()
                 new_text = self._extract_new_text(final_snap, prev_count, prev_text, prev_main, prompt)
                 return sorted(urls), new_text
 
-            # 2. Check strictly NEW assistant text response
+            # 2. Check strictly NEW assistant text response (wait briefly if an image is still loading inside the bubble)
+            has_pending_img = bool(snap.get("hasPendingImage"))
             candidate_text = self._extract_new_text(snap, prev_count, prev_text, prev_main, prompt)
-            if candidate_text:
+            if has_pending_img and candidate_text and is_complete and not is_generating:
+                if pending_img_since is None:
+                    pending_img_since = time.time()
+                elif time.time() - pending_img_since >= 8.0:
+                    has_pending_img = False
+            elif not has_pending_img:
+                pending_img_since = None
+
+            if candidate_text and not has_pending_img:
                 # Native Meta AI completion signal: new assistant bubble + data-streaming-complete="true" + feed not busy
                 if curr_count > prev_count and is_complete and not is_generating:
+                    # Short final sweep (0.6s) in case an image finished painting right as DONE flipped
+                    time.sleep(0.6)
+                    recheck = self._snapshot_dom()
+                    late_urls = [
+                        src for src in ((recheck.get("lastMediaUrls") or []) or (recheck.get("mediaUrls") or []))
+                        if isinstance(src, str) and src not in existing and is_media_url(src)
+                    ]
+                    if late_urls:
+                        return sorted(set(late_urls)), (self._extract_new_text(recheck, prev_count, prev_text, prev_main, prompt) or candidate_text)
                     return [], candidate_text
                 if candidate_text == last_text and not is_generating:
                     text_stable_count += 1

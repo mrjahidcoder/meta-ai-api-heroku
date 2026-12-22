@@ -10,6 +10,7 @@ browser tab cannot serve two prompts concurrently without corrupting state.
 """
 from __future__ import annotations
 
+from io import BytesIO
 import base64
 import queue
 import threading
@@ -40,6 +41,11 @@ from .utils import (
     logger,
     normalize_mode,
 )
+
+try:
+    from PIL import Image as PILImage
+except ImportError:
+    PILImage = None
 
 MAX_STORED_JOBS = 60
 MAX_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB per image
@@ -85,6 +91,40 @@ def _sniff_image_mime(data: bytes, header_ct: str = "") -> str:
     if base.startswith("image/") and base != "image/svg+xml":
         return base
     return "image/jpeg"
+
+
+def _convert_image_format(data: bytes, src_mime: str, target_format: Optional[str]) -> tuple[bytes, str]:
+    """Convert generated WebP/PNG images to JPEG or PNG when requested (ideal for WhatsApp)."""
+    fmt = str(target_format or "").strip().lower()
+    if fmt not in ("jpeg", "jpg", "png", "webp"):
+        return data, src_mime
+    if fmt == "jpg":
+        fmt = "jpeg"
+    desired_mime = f"image/{fmt}"
+    if src_mime == desired_mime or PILImage is None:
+        return data, src_mime
+    try:
+        with PILImage.open(BytesIO(data)) as img:
+            out_buf = BytesIO()
+            if fmt == "jpeg":
+                if img.mode in ("RGBA", "LA", "P"):
+                    bg = PILImage.new("RGB", img.size, (255, 255, 255))
+                    rgba = img.convert("RGBA")
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    img_rgb = bg
+                else:
+                    img_rgb = img.convert("RGB")
+                img_rgb.save(out_buf, format="JPEG", quality=90, optimize=True)
+            elif fmt == "png":
+                img.save(out_buf, format="PNG", optimize=True)
+            else:
+                img.save(out_buf, format="WEBP", quality=88)
+            converted = out_buf.getvalue()
+            if converted and len(converted) <= MAX_IMAGE_BYTES:
+                return converted, desired_mime
+    except Exception as exc:
+        logger.debug("[worker] Image format conversion to %s skipped: %s", fmt, exc)
+    return data, src_mime
 
 
 class BrowserWorker:
@@ -225,7 +265,12 @@ class BrowserWorker:
             self._browser_backend = getattr(self._client, "backend_name", None) or "playwright"
         return self._client
 
-    def _download_images(self, urls: List[str], cookies: Dict[str, str]) -> List[Dict[str, Any]]:
+    def _download_images(
+        self,
+        urls: List[str],
+        cookies: Dict[str, str],
+        target_format: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         blobs: List[Dict[str, Any]] = []
         if not urls:
             return blobs
@@ -255,6 +300,7 @@ class BrowserWorker:
                 if not raw or len(raw) > MAX_IMAGE_BYTES:
                     continue
                 mime = _sniff_image_mime(raw, resp.headers.get("content-type", ""))
+                raw, mime = _convert_image_format(raw, mime, target_format)
                 blobs.append({
                     "bytes": raw,
                     "mime_type": mime,
@@ -370,7 +416,8 @@ class BrowserWorker:
                 raw_urls = list(res.get("image_urls") or res.get("urls") or [])
                 out_cid = extract_conversation_id(res.get("conversation_id") or res.get("url")) or conv_id
 
-            blobs = self._download_images(raw_urls, active_cookies) if (include_images and raw_urls) else []
+            image_format = payload.get("image_format")
+            blobs = self._download_images(raw_urls, active_cookies, target_format=image_format) if (include_images and raw_urls) else []
             out_url = conversation_url(out_cid)
 
             with self._state_lock:

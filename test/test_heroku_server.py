@@ -29,7 +29,7 @@ from metaai_api.utils import (
     parse_cookie_records,
     parse_cookie_string,
 )
-from metaai_api.worker import BrowserWorker
+from metaai_api.worker import BrowserWorker, _convert_image_format
 
 
 class FakePgKv:
@@ -484,15 +484,30 @@ class PlaywrightBackendBugFixTests(unittest.TestCase):
         backend = PlaywrightBackend({"datr": "d", "ecto_1_sess": "e"})
         backend._check_auth = mock.Mock()
         snapshots = iter([
-            {"mediaUrls": [], "assistantCount": 1, "lastText": "OK", "isGenerating": False, "isComplete": True},
-            {"mediaUrls": [], "assistantCount": 2, "lastText": "SEC", "isGenerating": True, "isComplete": False},
-            {"mediaUrls": [], "assistantCount": 2, "lastText": "SECOND", "isGenerating": False, "isComplete": True},
+            {"mediaUrls": [], "lastMediaUrls": [], "assistantCount": 1, "lastText": "OK", "isGenerating": False, "isComplete": True, "hasPendingImage": False},
+            {"mediaUrls": [], "lastMediaUrls": [], "assistantCount": 2, "lastText": "SEC", "isGenerating": True, "isComplete": False, "hasPendingImage": False},
+            {"mediaUrls": [], "lastMediaUrls": [], "assistantCount": 2, "lastText": "SECOND", "isGenerating": False, "isComplete": True, "hasPendingImage": False},
+            {"mediaUrls": [], "lastMediaUrls": [], "assistantCount": 2, "lastText": "SECOND", "isGenerating": False, "isComplete": True, "hasPendingImage": False},
         ])
         backend._snapshot_dom = lambda: next(snapshots)
         with mock.patch("metaai_api.playwright_backend.time.sleep", return_value=None):
             urls, text = backend._wait_for_response(timeout=30, prev_count=1, prev_text="OK")
         self.assertEqual(urls, [])
         self.assertEqual(text, "SECOND")
+
+    def test_late_arriving_image_captured_on_done_recheck(self):
+        backend = PlaywrightBackend({"datr": "d", "ecto_1_sess": "e"})
+        backend._check_auth = mock.Mock()
+        img_url = "https://scontent.xx.fbcdn.net/v/t39.105495-1/generated_cat.webp"
+        snapshots = iter([
+            {"mediaUrls": [], "lastMediaUrls": [], "assistantCount": 1, "lastText": "Ei nao!", "isGenerating": False, "isComplete": True, "hasPendingImage": False},
+            {"mediaUrls": [img_url], "lastMediaUrls": [img_url], "assistantCount": 1, "lastText": "Ei nao!", "isGenerating": False, "isComplete": True, "hasPendingImage": False},
+        ])
+        backend._snapshot_dom = lambda: next(snapshots)
+        with mock.patch("metaai_api.playwright_backend.time.sleep", return_value=None):
+            urls, text = backend._wait_for_response(timeout=30, prev_count=0, prev_text="")
+        self.assertEqual(urls, [img_url])
+        self.assertEqual(text, "Ei nao!")
 
     def test_snapshot_js_skips_show_thinking_and_extracts_prose_answer(self):
         try:
@@ -519,8 +534,18 @@ class PlaywrightBackendBugFixTests(unittest.TestCase):
                   </div>
                 </div>
               </div>
+              <img src="https://scontent.xx.fbcdn.net/v/t39.105495-1/tiny_avatar.png" style="width:24px;height:24px;display:block" />
+              <img src="https://scontent.xx.fbcdn.net/v/t39.105495-1/cat_generated.webp" style="width:512px;height:512px;display:block" />
               <button data-testid="sources-pill">Sources</button>
             </div>
+          </div>
+        </div>
+        """
+        loading_html = """
+        <div role="feed" aria-label="Conversation messages" aria-busy="false">
+          <div data-testid="assistant-message" data-streaming-state="DONE" data-streaming-complete="true">
+            <div class="prose ur-markdown"><p>Creating your image...</p></div>
+            <div role="progressbar"></div>
           </div>
         </div>
         """
@@ -530,6 +555,8 @@ class PlaywrightBackendBugFixTests(unittest.TestCase):
                 page = b.new_page()
                 page.set_content(html)
                 snap = page.evaluate(SNAPSHOT_JS)
+                page.set_content(loading_html)
+                snap_loading = page.evaluate(SNAPSHOT_JS)
             finally:
                 b.close()
 
@@ -537,6 +564,30 @@ class PlaywrightBackendBugFixTests(unittest.TestCase):
         self.assertTrue(snap["isComplete"])
         self.assertFalse(snap["isGenerating"])
         self.assertEqual(snap["lastText"], "Hello! How can I help you today?")
+        self.assertEqual(snap["lastMediaUrls"], ["https://scontent.xx.fbcdn.net/v/t39.105495-1/cat_generated.webp"])
+        self.assertTrue(snap_loading["hasPendingImage"])
+
+    def test_convert_image_format_passthrough_and_jpeg_conversion(self):
+        # Unknown target or matching mime -> unchanged bytes
+        raw_fake = b"\xff\xd8\xff\xe0\x00\x10JFIF"
+        out, mime = _convert_image_format(raw_fake, "image/jpeg", "jpeg")
+        self.assertEqual((out, mime), (raw_fake, "image/jpeg"))
+
+        try:
+            from io import BytesIO
+            from PIL import Image
+        except ImportError:
+            # Without Pillow, gracefully passes through original WebP bytes
+            webp_stub = b"RIFF\x00\x00\x00\x00WEBP"
+            out2, mime2 = _convert_image_format(webp_stub, "image/webp", "jpeg")
+            self.assertEqual((out2, mime2), (webp_stub, "image/webp"))
+            return
+
+        buf = BytesIO()
+        Image.new("RGBA", (32, 32), (255, 100, 50, 200)).save(buf, format="WEBP")
+        converted, conv_mime = _convert_image_format(buf.getvalue(), "image/webp", "jpeg")
+        self.assertEqual(conv_mime, "image/jpeg")
+        self.assertTrue(converted.startswith(b"\xff\xd8\xff"))
 
     def test_logged_out_landing_page_raises_auth_error(self):
         backend = PlaywrightBackend({"datr": "d", "ecto_1_sess": "e"})
