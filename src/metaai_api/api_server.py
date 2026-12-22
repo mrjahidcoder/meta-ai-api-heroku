@@ -33,9 +33,9 @@ import hmac
 import os
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Union
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -101,13 +101,14 @@ class CancelRequest(BaseModel):
 
 
 class CookieUpdateRequest(BaseModel):
+    cookies: Optional[Union[List[Dict[str, Any]], Dict[str, str], str]] = None
     datr: Optional[str] = None
     ecto_1_sess: Optional[str] = None
     abra_sess: Optional[str] = None
     access_token: Optional[str] = None
     cookie_string: Optional[str] = None
     extra_cookies: Optional[Dict[str, str]] = None
-    replace: bool = False
+    replace: Optional[bool] = None
 
 
 class VideoRequest(BaseModel):
@@ -223,15 +224,22 @@ ADMIN_HTML = """<!doctype html>
 
   <div class="card">
     <h2>Update Meta AI Cookies (Runtime — No Redeploy)</h2>
-    <p class="sub">Paste either individual fields OR your full <code>Cookie:</code> header / Cookie-Editor JSON from <strong>meta.ai</strong>.</p>
-    <label for="cookie-str">Raw Cookie String or JSON Export (optional)</label>
-    <textarea id="cookie-str" placeholder="datr=...; ecto_1_sess=...; abra_sess=..."></textarea>
-    <label for="c-datr">datr (required if not in raw string)</label>
-    <input type="password" id="c-datr" placeholder="datr value">
-    <label for="c-ecto">ecto_1_sess (required if not in raw string)</label>
-    <input type="password" id="c-ecto" placeholder="ecto_1_sess value">
-    <label for="c-abra">abra_sess (optional)</label>
-    <input type="password" id="c-abra" placeholder="abra_sess value">
+    <p class="sub">Paste your <strong>Cookie-Editor JSON array</strong> <code>[{"domain":".meta.ai","name":"datr",...}]</code> directly below (or load a <code>.json</code> file, or paste a <code>Cookie:</code> header).</p>
+    <label for="cookie-str">Cookie-Editor JSON Array / Cookie String</label>
+    <textarea id="cookie-str" style="min-height:130px;font-family:ui-monospace,Consolas,monospace;font-size:12px;" placeholder='[{"domain": ".meta.ai", "name": "datr", "value": "..."}, {"domain": ".meta.ai", "name": "ecto_1_sess", "value": "..."}]'></textarea>
+    <div class="row" style="margin-top:8px;">
+      <input type="file" id="cookie-file" accept=".json,application/json,.txt" class="hidden">
+      <button type="button" class="sec" id="load-cookie-file-btn">Load .json File</button>
+    </div>
+    <details style="margin-top:12px;">
+      <summary style="cursor:pointer;color:var(--muted);font-size:12.5px;">Or enter individual fields manually (datr / ecto_1_sess / abra_sess)</summary>
+      <label for="c-datr">datr</label>
+      <input type="password" id="c-datr" placeholder="datr value">
+      <label for="c-ecto">ecto_1_sess</label>
+      <input type="password" id="c-ecto" placeholder="ecto_1_sess value">
+      <label for="c-abra">abra_sess (optional)</label>
+      <input type="password" id="c-abra" placeholder="abra_sess value">
+    </details>
     <div class="row">
       <button type="button" id="save-cookies-btn">Save Cookies &amp; Reload Browser</button>
       <button type="button" class="sec" id="cookie-status-btn">Check Cookie Status</button>
@@ -315,14 +323,38 @@ ADMIN_HTML = """<!doctype html>
     show('cookie-msg', JSON.stringify(d, null, 2));
   };
 
+  $('load-cookie-file-btn').onclick = () => $('cookie-file').click();
+  $('cookie-file').onchange = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    $('cookie-str').value = await file.text();
+    show('cookie-msg', 'Loaded ' + file.name + '. Click "Save Cookies & Reload Browser" to apply.');
+    e.target.value = '';
+  };
+
   $('save-cookies-btn').onclick = async () => {
-    const payload = {
-      cookie_string: $('cookie-str').value.trim() || null,
-      datr: $('c-datr').value.trim() || null,
-      ecto_1_sess: $('c-ecto').value.trim() || null,
-      abra_sess: $('c-abra').value.trim() || null,
-    };
-    const r = await fetch('/cookies', { method: 'POST', headers: headers(true), body: JSON.stringify(payload) });
+    const rawStr = $('cookie-str').value.trim();
+    const datr = $('c-datr').value.trim();
+    const ecto = $('c-ecto').value.trim();
+    const abra = $('c-abra').value.trim();
+
+    let bodyObj;
+    if (rawStr && rawStr.startsWith('[') && !datr && !ecto && !abra) {
+      try {
+        bodyObj = JSON.parse(rawStr);
+      } catch (err) {
+        show('cookie-msg', 'Invalid JSON array: ' + err.message);
+        return;
+      }
+    } else {
+      bodyObj = {
+        cookie_string: rawStr || null,
+        datr: datr || null,
+        ecto_1_sess: ecto || null,
+        abra_sess: abra || null,
+      };
+    }
+    const r = await fetch('/cookies', { method: 'POST', headers: headers(true), body: JSON.stringify(bodyObj) });
     const d = await r.json().catch(() => ({}));
     show('cookie-msg', 'HTTP ' + r.status + '\\n' + JSON.stringify(d, null, 2));
     if (r.ok) {
@@ -625,17 +657,24 @@ def create_app(
         return {"ok": True, **store.get_public_status()}
 
     @app.post("/cookies")
-    async def update_cookies(req: CookieUpdateRequest, _=Depends(verify_api_key)):
+    async def update_cookies(
+        payload: Union[List[Dict[str, Any]], CookieUpdateRequest] = Body(...),
+        _=Depends(verify_api_key),
+    ):
         try:
-            status_obj = store.update(
-                datr=req.datr,
-                ecto_1_sess=req.ecto_1_sess,
-                abra_sess=req.abra_sess,
-                access_token=req.access_token,
-                cookie_string=req.cookie_string,
-                extra_cookies=req.extra_cookies,
-                replace=req.replace,
-            )
+            if isinstance(payload, list):
+                status_obj = store.update(cookies=payload, replace=True)
+            else:
+                status_obj = store.update(
+                    cookies=payload.cookies,
+                    datr=payload.datr,
+                    ecto_1_sess=payload.ecto_1_sess,
+                    abra_sess=payload.abra_sess,
+                    access_token=payload.access_token,
+                    cookie_string=payload.cookie_string,
+                    extra_cookies=payload.extra_cookies,
+                    replace=payload.replace,
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except Exception as exc:

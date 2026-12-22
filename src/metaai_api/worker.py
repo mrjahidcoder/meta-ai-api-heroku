@@ -146,9 +146,18 @@ class BrowserWorker:
             self._worker_busy = False
             self._active_job_id = None
 
-    def _cookie_signature(self, cookies: Dict[str, str], access_token: Optional[str]) -> str:
+    def _cookie_signature(
+        self,
+        cookies: Dict[str, str],
+        cookie_records: List[Dict[str, Any]],
+        access_token: Optional[str],
+    ) -> str:
         items = sorted((k, v) for k, v in cookies.items())
-        return f"{items}|{access_token or ''}"
+        rec_items = sorted(
+            (r.get("domain", ""), r.get("name", ""), r.get("value", ""), bool(r.get("httpOnly")), bool(r.get("secure")), r.get("sameSite", ""))
+            for r in cookie_records
+        )
+        return f"{items}|{rec_items}|{access_token or ''}"
 
     def _close_client_on_worker(self) -> None:
         if self._client is not None:
@@ -164,13 +173,14 @@ class BrowserWorker:
     def _ensure_client_on_worker(self) -> Any:
         active = self.cookie_store.get_active()
         cookies = active["cookies"]
+        cookie_records = active.get("cookie_records") or []
         access_token = active.get("access_token")
         if not cookies.get("datr") or not cookies.get("ecto_1_sess"):
             raise AuthenticationError(
-                "Meta AI cookies are not configured. Set META_AI_DATR & META_AI_ECTO_1_SESS or POST /cookies."
+                "Meta AI cookies are not configured. Set META_AI_COOKIES_JSON (or META_AI_DATR & META_AI_ECTO_1_SESS) or POST /cookies."
             )
 
-        sig = self._cookie_signature(cookies, access_token)
+        sig = self._cookie_signature(cookies, cookie_records, access_token)
         if self._client is not None and self._client_cookie_sig != sig:
             logger.info("[worker] Cookies changed; recycling browser session.")
             self._close_client_on_worker()
@@ -181,6 +191,7 @@ class BrowserWorker:
             else:
                 self._client = MetaAI(
                     cookies=cookies,
+                    cookie_records=cookie_records,
                     access_token=access_token,
                     headed=self.headed,
                     backend=self.backend_preference,

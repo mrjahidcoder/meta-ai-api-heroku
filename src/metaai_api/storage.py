@@ -1,10 +1,12 @@
 """Persistent runtime cookie and configuration storage for MetaAI API server.
 
 Supports:
-- Environment variables (META_AI_DATR, META_AI_ECTO_1_SESS, META_AI_ABRA_SESS, META_AI_ACCESS_TOKEN)
+- Cookie-Editor / EditThisCookie JSON arrays (preserving domain, path, httpOnly,
+  secure, sameSite, expires for Playwright)
+- Environment variables: META_AI_COOKIES_JSON, META_AI_COOKIES_B64, META_AI_COOKIES,
+  or individual META_AI_DATR, META_AI_ECTO_1_SESS, META_AI_ABRA_SESS, META_AI_ACCESS_TOKEN
 - Runtime updates via API/dashboard persisted to PostgreSQL (Heroku DATABASE_URL)
   or local JSON file fallback (DATA_DIR/cookies.json)
-- Raw Cookie header string and browser extension JSON cookie parsing
 """
 from __future__ import annotations
 
@@ -14,13 +16,17 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from .utils import (
+    HTTP_ONLY_DEFAULTS,
+    build_default_cookie_records,
+    get_cookie_records_from_env,
     logger,
     mask_secret,
-    parse_cookie_string,
+    normalize_playwright_cookie,
+    parse_cookie_records,
     sanitize_cookies,
 )
 
@@ -127,6 +133,24 @@ class _PostgresKv:
                 cur.execute("DELETE FROM metaai_kv WHERE key = %s", (key,))
 
 
+def _merge_cookie_records(
+    base_records: List[Dict[str, Any]],
+    override_records: List[Dict[str, Any]],
+) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
+    by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for raw in base_records:
+        rec = normalize_playwright_cookie(raw)
+        if rec:
+            by_key[(rec["domain"], rec["name"])] = rec
+    for raw in override_records:
+        rec = normalize_playwright_cookie(raw)
+        if rec:
+            by_key[(rec["domain"], rec["name"])] = rec
+    merged_records = list(by_key.values())
+    cookies_map = {rec["name"]: rec["value"] for rec in merged_records}
+    return cookies_map, merged_records
+
+
 class CookieStore:
     """Manages Meta AI cookies across env vars, local disk, and optional PostgreSQL."""
 
@@ -164,17 +188,8 @@ class CookieStore:
     def backend_name(self) -> str:
         return self._backend_name
 
-    def _env_cookies(self) -> Dict[str, str]:
-        raw: Dict[str, str] = {}
-        for env_key, cookie_name in (
-            ("META_AI_DATR", "datr"),
-            ("META_AI_ECTO_1_SESS", "ecto_1_sess"),
-            ("META_AI_ABRA_SESS", "abra_sess"),
-        ):
-            val = (self._env.get(env_key) or "").strip()
-            if val:
-                raw[cookie_name] = val
-        return sanitize_cookies(raw)
+    def _env_cookies_and_records(self) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
+        return get_cookie_records_from_env(self._env)
 
     def _env_access_token(self) -> str:
         return (self._env.get("META_AI_ACCESS_TOKEN") or "").strip()
@@ -195,9 +210,16 @@ class CookieStore:
                 except Exception as exc:
                     logger.warning("[storage] Failed loading cookies from %s: %s", self._file_path, exc)
             if isinstance(record, dict) and record.get("from_api"):
+                raw_recs = record.get("cookie_records")
+                if isinstance(raw_recs, list) and raw_recs:
+                    c_map, c_recs = parse_cookie_records(raw_recs)
+                else:
+                    c_map = sanitize_cookies(record.get("cookies"))
+                    c_recs = build_default_cookie_records(c_map)
                 self._saved_record = {
                     "from_api": True,
-                    "cookies": sanitize_cookies(record.get("cookies")),
+                    "cookies": c_map,
+                    "cookie_records": c_recs,
                     "access_token": str(record.get("access_token") or "").strip(),
                     "updated_at": int(record.get("updated_at") or 0),
                 }
@@ -232,18 +254,20 @@ class CookieStore:
             logger.warning("[storage] Could not mirror cookies to local file: %s", exc)
 
     def get_active(self) -> Dict[str, Any]:
-        """Return effective cookies, access_token, source, and updated_at."""
+        """Return effective cookies map, Playwright cookie_records, access_token, source, and updated_at."""
         with self._lock:
-            env_cookies = self._env_cookies()
+            env_cookies, env_records = self._env_cookies_and_records()
             env_token = self._env_access_token()
 
             if self._saved_record and self._saved_record.get("from_api"):
-                merged = dict(env_cookies)
-                merged.update(self._saved_record.get("cookies") or {})
-                merged = sanitize_cookies(merged)
+                saved_recs = self._saved_record.get("cookie_records") or build_default_cookie_records(
+                    self._saved_record.get("cookies") or {}
+                )
+                cookies_map, merged_records = _merge_cookie_records(env_records, saved_recs)
                 token = self._saved_record.get("access_token") or env_token
                 return {
-                    "cookies": merged,
+                    "cookies": cookies_map,
+                    "cookie_records": merged_records,
                     "access_token": token or None,
                     "source": "api",
                     "updated_at": self._saved_record.get("updated_at") or 0,
@@ -252,6 +276,7 @@ class CookieStore:
             if env_cookies:
                 return {
                     "cookies": env_cookies,
+                    "cookie_records": env_records,
                     "access_token": env_token or None,
                     "source": "env",
                     "updated_at": 0,
@@ -259,6 +284,7 @@ class CookieStore:
 
             return {
                 "cookies": {},
+                "cookie_records": [],
                 "access_token": env_token or None,
                 "source": "none",
                 "updated_at": 0,
@@ -271,37 +297,73 @@ class CookieStore:
     def update(
         self,
         *,
+        cookies: Any = None,
         datr: Optional[str] = None,
         ecto_1_sess: Optional[str] = None,
         abra_sess: Optional[str] = None,
         access_token: Optional[str] = None,
         cookie_string: Optional[str] = None,
         extra_cookies: Optional[Dict[str, str]] = None,
-        replace: bool = False,
+        replace: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Update and persist Meta AI cookies at runtime."""
+        """Update and persist Meta AI cookies (supports full Cookie-Editor JSON arrays)."""
         with self._lock:
-            current = {} if replace else dict(self.get_active()["cookies"])
-            current_token = "" if replace else str(self.get_active().get("access_token") or "")
+            # If caller passes a full cookie array, replace stale cookie metadata by default
+            is_full_export = isinstance(cookies, list) or (
+                isinstance(cookie_string, str) and cookie_string.strip().startswith("[")
+            )
+            should_replace = is_full_export if replace is None else bool(replace)
 
+            active = self.get_active()
+            base_records: List[Dict[str, Any]] = [] if should_replace else list(active.get("cookie_records") or [])
+            current_token = "" if should_replace else str(active.get("access_token") or "")
+
+            override_records: List[Dict[str, Any]] = []
+            if cookies is not None:
+                _, recs = parse_cookie_records(cookies)
+                override_records.extend(recs)
             if cookie_string and cookie_string.strip():
-                current.update(parse_cookie_string(cookie_string))
+                _, recs = parse_cookie_records(cookie_string)
+                override_records.extend(recs)
             if extra_cookies:
-                current.update(sanitize_cookies(extra_cookies))
-            if datr is not None and datr.strip():
-                current["datr"] = datr.strip()
-            if ecto_1_sess is not None and ecto_1_sess.strip():
-                current["ecto_1_sess"] = ecto_1_sess.strip()
-            if abra_sess is not None:
-                if abra_sess.strip():
-                    current["abra_sess"] = abra_sess.strip()
-                else:
-                    current.pop("abra_sess", None)
+                override_records.extend(build_default_cookie_records(extra_cookies))
 
-            cleaned = sanitize_cookies(current)
-            if not cleaned.get("datr") or not cleaned.get("ecto_1_sess"):
+            cookies_map, merged_records = _merge_cookie_records(base_records, override_records)
+
+            def _set_single(name: str, val: Optional[str], allow_delete: bool = False):
+                nonlocal cookies_map, merged_records
+                if val is None:
+                    return
+                cleaned_val = val.strip()
+                if not cleaned_val:
+                    if allow_delete:
+                        merged_records = [r for r in merged_records if r["name"] != name]
+                        cookies_map.pop(name, None)
+                    return
+                updated_existing = False
+                for r in merged_records:
+                    if r["name"] == name:
+                        r["value"] = cleaned_val
+                        updated_existing = True
+                if not updated_existing:
+                    merged_records.append({
+                        "name": name,
+                        "value": cleaned_val,
+                        "domain": ".meta.ai",
+                        "path": "/",
+                        "httpOnly": name in HTTP_ONLY_DEFAULTS,
+                        "secure": True,
+                        "sameSite": "Lax",
+                    })
+                cookies_map[name] = cleaned_val
+
+            _set_single("datr", datr, allow_delete=False)
+            _set_single("ecto_1_sess", ecto_1_sess, allow_delete=False)
+            _set_single("abra_sess", abra_sess, allow_delete=True)
+
+            if not cookies_map.get("datr") or not cookies_map.get("ecto_1_sess"):
                 raise ValueError(
-                    "Both 'datr' and 'ecto_1_sess' cookies are required (either as fields or inside cookie_string)."
+                    "Both 'datr' and 'ecto_1_sess' cookies are required (inside JSON array, cookie_string, or fields)."
                 )
 
             next_token = current_token
@@ -310,7 +372,8 @@ class CookieStore:
 
             record = {
                 "from_api": True,
-                "cookies": cleaned,
+                "cookies": cookies_map,
+                "cookie_records": merged_records,
                 "access_token": next_token,
                 "updated_at": int(time.time() * 1000),
             }
@@ -329,15 +392,25 @@ class CookieStore:
         """Return safe masked status without leaking raw secret values."""
         active = self.get_active()
         cookies = active["cookies"]
+        records = active.get("cookie_records") or []
         token = active.get("access_token") or ""
+
+        ecto_expires = None
+        for rec in records:
+            if rec.get("name") == "ecto_1_sess" and rec.get("expires"):
+                ecto_expires = int(float(rec["expires"]))
+                break
+
         return {
             "configured": bool(cookies.get("datr") and cookies.get("ecto_1_sess")),
             "source": active["source"],
             "storage_backend": self._backend_name,
+            "cookie_count": len(records) or len(cookies),
             "has_datr": bool(cookies.get("datr")),
             "datr_hint": mask_secret(cookies.get("datr")),
             "has_ecto_1_sess": bool(cookies.get("ecto_1_sess")),
             "ecto_1_sess_hint": mask_secret(cookies.get("ecto_1_sess")),
+            "ecto_1_sess_expires_at": ecto_expires,
             "has_abra_sess": bool(cookies.get("abra_sess")),
             "abra_sess_hint": mask_secret(cookies.get("abra_sess")),
             "has_access_token": bool(token),

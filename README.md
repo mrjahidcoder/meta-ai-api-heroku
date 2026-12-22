@@ -83,13 +83,18 @@ Authentication (when `API_KEY` or `META_AI_API_KEY` is set): pass either `X-API-
 | `/media` | POST | Yes | Fetch media by GraphQL card ID |
 | `/reset` | POST | Yes | Close & reset browser session |
 
-### Example: Update Cookies at Runtime
+### Example: Update Cookies at Runtime (Cookie-Editor JSON Array)
+
+Paste your exact Cookie-Editor JSON export directly as the request body (or via the dashboard at `/` or `META_AI_COOKIES_JSON` Heroku Config Var). All Playwright attributes (`domain`, `path`, `httpOnly`, `secure`, `sameSite`, `expirationDate` → `expires`, plus extra cookies like `rd_challenge`, `theme`, `wd`, `_fbp`, `dpr`, `sidebar_state`) are preserved automatically:
 
 ```bash
 curl -X POST https://your-metaai-app.herokuapp.com/cookies \
   -H "X-API-Key: YOUR_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"cookie_string": "datr=YOUR_DATR; ecto_1_sess=YOUR_ECTO_1_SESS"}'
+  -d '[
+    {"domain": ".meta.ai", "expirationDate": 1832188449, "httpOnly": true, "name": "datr", "path": "/", "sameSite": "lax", "secure": true, "value": "YOUR_DATR"},
+    {"domain": ".meta.ai", "expirationDate": 1829476649, "httpOnly": true, "name": "ecto_1_sess", "path": "/", "sameSite": "lax", "secure": true, "value": "YOUR_ECTO_1_SESS"}
+  ]'
 ```
 
 ### Example: Async Chat + Multi-Turn Resume

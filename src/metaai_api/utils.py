@@ -1,11 +1,12 @@
 """Utility functions and constants for metaai_api."""
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import re
-from typing import Dict, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 DEFAULT_UA = (
@@ -36,81 +37,268 @@ ALLOWED_MEDIA_HOST_SUFFIXES = (
     ".meta.ai",
     ".facebook.com",
 )
+ALLOWED_COOKIE_DOMAIN_SUFFIXES = (
+    ".meta.ai",
+    "meta.ai",
+    ".facebook.com",
+    "facebook.com",
+    ".meta.com",
+    "meta.com",
+)
 
 CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 PROMPT_URL_RE = re.compile(r"/(?:prompts?|c)/([A-Za-z0-9_-]{8,128})")
-KNOWN_COOKIE_NAMES = ("datr", "ecto_1_sess", "abra_sess", "c_user", "xs", "wd", "dpr", "ps_l", "ps_n")
+HTTP_ONLY_DEFAULTS = frozenset({"datr", "ecto_1_sess", "abra_sess", "rd_challenge", "xs", "sb"})
 
 logger = logging.getLogger(__name__)
 
 
-def get_cookies_from_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """Load cookies from environment variables."""
-    source = env if env is not None else os.environ
-    datr = (source.get("META_AI_DATR") or "").strip()
-    ecto = (source.get("META_AI_ECTO_1_SESS") or "").strip()
-    if not datr or not ecto:
-        return {}
-    cookies: Dict[str, str] = {"datr": datr, "ecto_1_sess": ecto}
-    abra = (source.get("META_AI_ABRA_SESS") or "").strip()
-    if abra:
-        cookies["abra_sess"] = abra
-    return cookies
+def _is_safe_cookie_name(name: str) -> bool:
+    return bool(
+        name
+        and len(name) <= 128
+        and not any(ch in name for ch in ("\r", "\n", ";", "=", " ", "\t"))
+    )
 
 
-def parse_cookie_string(raw: str) -> Dict[str, str]:
-    """Parse cookies from a Cookie header string or browser-extension JSON export.
+def _is_safe_cookie_value(value: str) -> bool:
+    return bool(value and len(value) <= 4096 and not any(ch in value for ch in ("\r", "\n")))
 
-    Supports:
-    - Header format: ``datr=abc; ecto_1_sess=xyz; abra_sess=123``
-    - JSON dict: ``{"datr": "abc", "ecto_1_sess": "xyz"}``
-    - JSON array (Cookie-Editor / EditThisCookie): ``[{"name": "datr", "value": "abc"}, ...]``
-    """
+
+def _normalize_cookie_domain(raw: Optional[str]) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ".meta.ai"
+    dom = raw.strip().lower()
+    if any(ch in dom for ch in ("/", " ", "\r", "\n", ":")):
+        return ".meta.ai"
+    bare = dom.lstrip(".")
+    if any(bare == s.lstrip(".") or bare.endswith("." + s.lstrip(".")) for s in ALLOWED_COOKIE_DOMAIN_SUFFIXES):
+        return dom
+    return ".meta.ai"
+
+
+def _normalize_same_site(raw: Any) -> Optional[str]:
     if not isinstance(raw, str):
-        return {}
+        return None
+    v = raw.strip().lower()
+    if v == "strict":
+        return "Strict"
+    if v == "lax":
+        return "Lax"
+    if v in ("none", "no_restriction"):
+        return "None"
+    return None
+
+
+def normalize_playwright_cookie(item: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Convert a Cookie-Editor / EditThisCookie / DevTools dict into a strict Playwright cookie."""
+    if not isinstance(item, Mapping):
+        return None
+    name = item.get("name")
+    value = item.get("value")
+    if not isinstance(name, str) or not isinstance(value, str):
+        return None
+    name = name.strip()
+    value = value.strip()
+    if not _is_safe_cookie_name(name) or not _is_safe_cookie_value(value):
+        return None
+
+    domain = _normalize_cookie_domain(item.get("domain"))
+    path = item.get("path")
+    if not isinstance(path, str) or not path.strip().startswith("/"):
+        path = "/"
+    else:
+        path = path.strip()
+
+    secure = bool(item.get("secure", True))
+    http_only = bool(item.get("httpOnly", name in HTTP_ONLY_DEFAULTS))
+    same_site = _normalize_same_site(item.get("sameSite"))
+    if same_site == "None":
+        # Chromium rejects SameSite=None unless Secure=true
+        secure = True
+
+    record: Dict[str, Any] = {
+        "name": name,
+        "value": value,
+        "domain": domain,
+        "path": path,
+        "httpOnly": http_only,
+        "secure": secure,
+    }
+    if same_site is not None:
+        record["sameSite"] = same_site
+
+    is_session = bool(item.get("session", False))
+    exp_raw = item.get("expires", item.get("expirationDate"))
+    if not is_session and exp_raw is not None:
+        try:
+            exp_val = float(exp_raw)
+            if exp_val > 0:
+                record["expires"] = exp_val
+        except (TypeError, ValueError):
+            pass
+
+    return record
+
+
+def build_default_cookie_records(cookies: Mapping[str, str]) -> List[Dict[str, Any]]:
+    """Synthesize clean Playwright cookie records from a simple {name: value} map."""
+    out: List[Dict[str, Any]] = []
+    for name, value in sanitize_cookies(cookies).items():
+        rec: Dict[str, Any] = {
+            "name": name,
+            "value": value,
+            "domain": ".meta.ai",
+            "path": "/",
+            "httpOnly": name in HTTP_ONLY_DEFAULTS,
+            "secure": True,
+            "sameSite": "Lax",
+        }
+        out.append(rec)
+    return out
+
+
+def parse_cookie_records(raw: Any) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
+    """Parse cookies from any supported format into (name->value map, Playwright cookie records).
+
+    Supported inputs:
+    - Cookie-Editor / EditThisCookie JSON array (list or JSON string)
+    - Base64-encoded JSON array or dict
+    - JSON dict or Python dict ({"datr": "...", "ecto_1_sess": "..."})
+    - Raw browser Cookie header ("datr=...; ecto_1_sess=...; ...")
+    """
+    if raw is None:
+        return {}, []
+
+    # Direct Python list of Cookie-Editor objects
+    if isinstance(raw, list):
+        records_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        cookies_map: Dict[str, str] = {}
+        for item in raw:
+            rec = normalize_playwright_cookie(item)
+            if rec:
+                records_by_key[(rec["domain"], rec["name"])] = rec
+                cookies_map[rec["name"]] = rec["value"]
+        return cookies_map, list(records_by_key.values())
+
+    # Direct Python dict (either {name: value} OR single cookie object with "name"+"value")
+    if isinstance(raw, Mapping):
+        if isinstance(raw.get("name"), str) and isinstance(raw.get("value"), str) and len(raw) <= 15 and "datr" not in raw:
+            rec = normalize_playwright_cookie(raw)
+            if rec:
+                return {rec["name"]: rec["value"]}, [rec]
+        cleaned = sanitize_cookies(raw)
+        return cleaned, build_default_cookie_records(cleaned)
+
+    if not isinstance(raw, str):
+        return {}, []
+
     text = raw.strip()
     if not text:
-        return {}
+        return {}, []
 
     if text.lower().startswith("cookie:"):
         text = text[7:].strip()
 
-    parsed: Dict[str, str] = {}
-
-    if text.startswith("{") or text.startswith("["):
+    # Try direct JSON first
+    if text.startswith("[") or text.startswith("{"):
         try:
             obj = json.loads(text)
-            if isinstance(obj, dict):
-                for k, v in obj.items():
-                    if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
-                        parsed[k.strip()] = v.strip()
-                return parsed
-            if isinstance(obj, list):
-                for item in obj:
-                    if not isinstance(item, dict):
-                        continue
-                    name = item.get("name")
-                    val = item.get("value")
-                    if isinstance(name, str) and isinstance(val, str) and name.strip() and val.strip():
-                        parsed[name.strip()] = val.strip()
-                return parsed
+            return parse_cookie_records(obj)
         except (ValueError, TypeError):
             pass
 
+    # Try base64-encoded JSON if there is no '=' cookie pair structure
+    if ";" not in text and "=" not in text[:24]:
+        try:
+            decoded = base64.b64decode(text, validate=True).decode("utf-8").strip()
+            if decoded.startswith("[") or decoded.startswith("{"):
+                return parse_cookie_records(json.loads(decoded))
+        except Exception:
+            pass
+
+    # Fallback: Cookie header string ("datr=...; ecto_1_sess=...")
+    parsed: Dict[str, str] = {}
     for part in text.split(";"):
         if "=" not in part:
             continue
         k, v = part.split("=", 1)
         k = k.strip()
         v = v.strip()
-        if k and v:
+        if _is_safe_cookie_name(k) and _is_safe_cookie_value(v):
             parsed[k] = v
-    return parsed
+    return parsed, build_default_cookie_records(parsed)
 
 
-def sanitize_cookies(cookies: Optional[Dict[str, str]]) -> Dict[str, str]:
+def parse_cookie_string(raw: str) -> Dict[str, str]:
+    """Parse cookies from a Cookie header string or JSON export into a {name: value} dict."""
+    cookies_map, _ = parse_cookie_records(raw)
+    return cookies_map
+
+
+def get_cookie_records_from_env(env: Optional[Mapping[str, str]] = None) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
+    """Load cookies and full Playwright records from environment variables.
+
+    Supports:
+    - META_AI_COOKIES_JSON (Cookie-Editor JSON array or dict)
+    - META_AI_COOKIES_B64 (Base64-encoded Cookie-Editor JSON)
+    - META_AI_COOKIES (JSON or Cookie header string)
+    - META_AI_DATR / META_AI_ECTO_1_SESS / META_AI_ABRA_SESS
+    """
+    source = env if env is not None else os.environ
+    records_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    cookies_map: Dict[str, str] = {}
+
+    for env_name in ("META_AI_COOKIES_JSON", "META_AI_COOKIES_B64", "META_AI_COOKIES"):
+        val = (source.get(env_name) or "").strip()
+        if not val:
+            continue
+        if env_name == "META_AI_COOKIES_B64":
+            try:
+                val = base64.b64decode(val).decode("utf-8")
+            except Exception:
+                continue
+        c_map, c_recs = parse_cookie_records(val)
+        for rec in c_recs:
+            records_by_key[(rec["domain"], rec["name"])] = rec
+            cookies_map[rec["name"]] = rec["value"]
+
+    for env_key, cookie_name in (
+        ("META_AI_DATR", "datr"),
+        ("META_AI_ECTO_1_SESS", "ecto_1_sess"),
+        ("META_AI_ABRA_SESS", "abra_sess"),
+    ):
+        val = (source.get(env_key) or "").strip()
+        if val and _is_safe_cookie_value(val):
+            cookies_map[cookie_name] = val
+            key = (".meta.ai", cookie_name)
+            if key in records_by_key:
+                records_by_key[key]["value"] = val
+            else:
+                records_by_key[key] = {
+                    "name": cookie_name,
+                    "value": val,
+                    "domain": ".meta.ai",
+                    "path": "/",
+                    "httpOnly": cookie_name in HTTP_ONLY_DEFAULTS,
+                    "secure": True,
+                    "sameSite": "Lax",
+                }
+
+    return cookies_map, list(records_by_key.values())
+
+
+def get_cookies_from_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Load cookies from environment variables into a {name: value} dict."""
+    cookies_map, _ = get_cookie_records_from_env(env)
+    if not cookies_map.get("datr") or not cookies_map.get("ecto_1_sess"):
+        return {}
+    return cookies_map
+
+
+def sanitize_cookies(cookies: Optional[Mapping[str, Any]]) -> Dict[str, str]:
     """Return a clean dict of non-empty string cookie pairs."""
-    if not isinstance(cookies, dict):
+    if not isinstance(cookies, Mapping):
         return {}
     out: Dict[str, str] = {}
     for k, v in cookies.items():
@@ -118,13 +306,7 @@ def sanitize_cookies(cookies: Optional[Dict[str, str]]) -> Dict[str, str]:
             continue
         ck = k.strip()
         cv = v.strip()
-        if not ck or not cv:
-            continue
-        if len(ck) > 128 or len(cv) > 4096:
-            continue
-        if any(ch in ck for ch in ("\r", "\n", ";", "=", " ")):
-            continue
-        if any(ch in cv for ch in ("\r", "\n")):
+        if not _is_safe_cookie_name(ck) or not _is_safe_cookie_value(cv):
             continue
         out[ck] = cv
     return out

@@ -21,10 +21,13 @@ from .exceptions import (
 )
 from .utils import (
     DEFAULT_UA,
+    build_default_cookie_records,
     conversation_url,
     extract_conversation_id,
     is_media_url,
     logger,
+    normalize_playwright_cookie,
+    parse_cookie_records,
 )
 
 try:
@@ -126,12 +129,19 @@ class PlaywrightBackend:
 
     def __init__(
         self,
-        cookies: dict,
+        cookies: Any,
         headed: bool = False,
         session_name: str = "metaai",
         user_agent: str = DEFAULT_UA,
+        cookie_records: Optional[List[Dict[str, Any]]] = None,
     ):
-        self.cookies = dict(cookies or {})
+        parsed_map, parsed_records = parse_cookie_records(cookies)
+        self.cookies = parsed_map
+        if cookie_records:
+            clean_recs = [r for r in (normalize_playwright_cookie(c) for c in cookie_records) if r]
+            self.cookie_records = clean_recs or parsed_records or build_default_cookie_records(self.cookies)
+        else:
+            self.cookie_records = parsed_records or build_default_cookie_records(self.cookies)
         self.headed = headed
         self.session_name = session_name
         self.user_agent = user_agent
@@ -150,6 +160,16 @@ class PlaywrightBackend:
                 "  playwright install chromium\n"
                 "  playwright install-deps  # Linux only"
             )
+
+    def build_playwright_cookies(self) -> List[Dict[str, Any]]:
+        """Return strictly normalized Playwright cookie dicts (preserving httpOnly/secure/sameSite/expires)."""
+        source = self.cookie_records or build_default_cookie_records(self.cookies)
+        out: List[Dict[str, Any]] = []
+        for raw in source:
+            rec = normalize_playwright_cookie(raw)
+            if rec:
+                out.append(rec)
+        return out
 
     def is_alive(self) -> bool:
         """Return True if the Playwright browser & page are still open and healthy."""
@@ -189,17 +209,7 @@ class PlaywrightBackend:
             viewport={"width": 1280, "height": 720},
         )
 
-        cookie_list = []
-        for name, value in self.cookies.items():
-            if not name or not value:
-                continue
-            cookie_list.append({
-                "name": str(name),
-                "value": str(value),
-                "domain": ".meta.ai",
-                "path": "/",
-                "secure": True,
-            })
+        cookie_list = self.build_playwright_cookies()
         if cookie_list:
             self._context.add_cookies(cookie_list)
 

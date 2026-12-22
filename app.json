@@ -1,6 +1,6 @@
 {
   "name": "Meta AI API Server (Heroku)",
-  "description": "Heroku-ready async REST API & single-worker Playwright server for Meta AI with multi-conversation switching, image forwarding, runtime cookie updates (PostgreSQL-backed), and drop-in compatibility with whatsapp-ai-agent-heroku.",
+  "description": "Heroku-ready async REST API & single-worker Playwright server for Meta AI with Cookie-Editor JSON array support, multi-conversation switching, image forwarding, runtime cookie updates (PostgreSQL-backed), and drop-in compatibility with whatsapp-ai-agent-heroku.",
   "keywords": [
     "meta-ai",
     "metaai",
@@ -17,12 +17,16 @@
       "description": "Auto-generated secret for X-API-Key / Authorization: Bearer authentication.",
       "generator": "secret"
     },
+    "META_AI_COOKIES_JSON": {
+      "description": "Optional at deploy time: Paste your full Cookie-Editor JSON array from https://www.meta.ai/ (e.g. [{\"domain\":\".meta.ai\",\"name\":\"datr\",...}, ...]). You can also paste or upload it anytime after deploy at / or via POST /cookies.",
+      "required": false
+    },
     "META_AI_DATR": {
-      "description": "Optional at deploy time: Meta AI 'datr' cookie from https://www.meta.ai/ (can also be pasted later in the built-in dashboard at / or via POST /cookies).",
+      "description": "Optional alternative to META_AI_COOKIES_JSON: Meta AI 'datr' cookie.",
       "required": false
     },
     "META_AI_ECTO_1_SESS": {
-      "description": "Optional at deploy time: Meta AI 'ecto_1_sess' cookie from https://www.meta.ai/ (can also be updated anytime at / or via POST /cookies without redeploying).",
+      "description": "Optional alternative to META_AI_COOKIES_JSON: Meta AI 'ecto_1_sess' cookie.",
       "required": false
     },
     "META_AI_ABRA_SESS": {

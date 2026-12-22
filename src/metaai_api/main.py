@@ -21,7 +21,15 @@ from .exceptions import (
     TimeoutError,
 )
 from .generation import GenerationAPI
-from .utils import DEFAULT_UA, conversation_url, extract_conversation_id, get_cookies_from_env, logger
+from .utils import (
+    DEFAULT_UA,
+    conversation_url,
+    extract_conversation_id,
+    get_cookie_records_from_env,
+    logger,
+    normalize_playwright_cookie,
+    parse_cookie_records,
+)
 
 __version__ = "5.4.0"
 
@@ -31,7 +39,7 @@ class MetaAI:
 
     def __init__(
         self,
-        cookies: Optional[Dict[str, str]] = None,
+        cookies: Optional[Union[Dict[str, str], List[Dict[str, Any]], str]] = None,
         access_token: Optional[str] = None,
         headed: bool = False,
         session_name: str = "metaai",
@@ -39,21 +47,29 @@ class MetaAI:
         fb_email: Optional[str] = None,
         fb_password: Optional[str] = None,
         backend: str = "auto",
+        cookie_records: Optional[List[Dict[str, Any]]] = None,
     ):
         if cookies is None:
-            cookies = get_cookies_from_env()
+            cookies_map, parsed_records = get_cookie_records_from_env()
+        else:
+            cookies_map, parsed_records = parse_cookie_records(cookies)
 
-        if not cookies.get("datr") or not cookies.get("ecto_1_sess"):
+        if cookie_records:
+            clean_recs = [r for r in (normalize_playwright_cookie(c) for c in cookie_records) if r]
+            if clean_recs:
+                parsed_records = clean_recs
+                for rec in clean_recs:
+                    cookies_map[rec["name"]] = rec["value"]
+
+        if not cookies_map.get("datr") or not cookies_map.get("ecto_1_sess"):
             raise MetaAIError(
                 "cookies with 'datr' and 'ecto_1_sess' are required.\n\n"
-                "Get them from:\n"
-                "1. Open https://www.meta.ai/ and log in\n"
-                "2. DevTools (F12) → Application → Cookies\n"
-                "3. Copy 'datr' and 'ecto_1_sess' values\n\n"
-                "Or set env vars: META_AI_DATR and META_AI_ECTO_1_SESS"
+                "You can pass a Cookie-Editor JSON array, a Cookie header string, a dict, "
+                "or set META_AI_COOKIES_JSON / META_AI_DATR + META_AI_ECTO_1_SESS."
             )
 
-        self.cookies = dict(cookies)
+        self.cookies = cookies_map
+        self.cookie_records = parsed_records
         self.access_token = access_token or os.getenv("META_AI_ACCESS_TOKEN")
         self.headed = headed
         self.session_name = session_name
@@ -108,6 +124,7 @@ class MetaAI:
                 if sync_playwright is not None:
                     self._browser = PlaywrightBackend(
                         cookies=self.cookies,
+                        cookie_records=self.cookie_records,
                         headed=self.headed,
                         session_name=self.session_name,
                         user_agent=self.user_agent,

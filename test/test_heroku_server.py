@@ -1,6 +1,7 @@
 """Comprehensive unit & API tests for bug-fixed, Heroku-ready metaai-api."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -25,6 +26,7 @@ from metaai_api.utils import (
     is_allowed_meta_media_url,
     mask_secret,
     normalize_mode,
+    parse_cookie_records,
     parse_cookie_string,
 )
 from metaai_api.worker import BrowserWorker
@@ -189,6 +191,94 @@ class UtilsTests(unittest.TestCase):
         self.assertFalse(is_allowed_meta_media_url("https://169.254.169.254/latest/meta-data"))
         self.assertFalse(is_allowed_meta_media_url("https://evil.com/fbcdn.net/img.jpg"))
 
+    def test_cookie_editor_json_array_normalization_for_playwright(self):
+        sample_export = [
+            {
+                "domain": ".meta.ai",
+                "expirationDate": 1832188449.470849,
+                "hostOnly": False,
+                "httpOnly": True,
+                "name": "datr",
+                "path": "/",
+                "sameSite": "lax",
+                "secure": True,
+                "session": False,
+                "storeId": None,
+                "value": "FAKE_DATR_1234",
+            },
+            {
+                "domain": ".meta.ai",
+                "expirationDate": 1829476649.549638,
+                "hostOnly": False,
+                "httpOnly": True,
+                "name": "ecto_1_sess",
+                "path": "/",
+                "sameSite": "lax",
+                "secure": True,
+                "session": False,
+                "storeId": None,
+                "value": "FAKE_ECTO_LONG_VALUE_5678",
+            },
+            {
+                "domain": ".meta.ai",
+                "expirationDate": 1829169369.262606,
+                "hostOnly": False,
+                "httpOnly": False,
+                "name": "theme",
+                "path": "/",
+                "sameSite": None,
+                "secure": True,
+                "session": False,
+                "storeId": None,
+                "value": "%7B%22connectorsDismissed%22%3Atrue%7D",
+            },
+            {
+                "domain": ".meta.ai",
+                "expirationDate": 1805405127,
+                "hostOnly": False,
+                "httpOnly": False,
+                "name": "_fbp",
+                "path": "/",
+                "sameSite": "lax",
+                "secure": False,
+                "session": False,
+                "storeId": None,
+                "value": "fb.1.1797629006411.904077672191942982",
+            },
+            {
+                "domain": ".meta.ai",
+                "expirationDate": 1798021316.456021,
+                "hostOnly": False,
+                "httpOnly": True,
+                "name": "rd_challenge",
+                "path": "/",
+                "sameSite": "lax",
+                "secure": True,
+                "session": False,
+                "storeId": None,
+                "value": "FAKE_RD_CHALLENGE",
+            },
+        ]
+        c_map, c_recs = parse_cookie_records(sample_export)
+        self.assertEqual(len(c_map), 5)
+        self.assertEqual(c_map["rd_challenge"], "FAKE_RD_CHALLENGE")
+
+        backend = PlaywrightBackend(sample_export)
+        pw_cookies = backend.build_playwright_cookies()
+        by_name = {c["name"]: c for c in pw_cookies}
+        allowed_keys = {"name", "value", "domain", "path", "httpOnly", "secure", "sameSite", "expires"}
+        for c in pw_cookies:
+            self.assertTrue(set(c.keys()).issubset(allowed_keys), f"Unexpected Playwright keys: {c.keys()}")
+            if "sameSite" in c:
+                self.assertIn(c["sameSite"], ("Strict", "Lax", "None"))
+
+        self.assertEqual(by_name["datr"]["sameSite"], "Lax")
+        self.assertTrue(by_name["datr"]["httpOnly"])
+        self.assertAlmostEqual(by_name["datr"]["expires"], 1832188449.470849, places=3)
+        self.assertNotIn("sameSite", by_name["theme"])
+        self.assertFalse(by_name["_fbp"]["secure"])
+        self.assertTrue(by_name["rd_challenge"]["httpOnly"])
+
     def test_helpers(self):
         self.assertEqual(mask_secret("abcdef1234"), "••••1234")
         self.assertEqual(mask_secret("abc"), "••••")
@@ -225,6 +315,48 @@ class CookieStoreTests(unittest.TestCase):
             cleared = store2.clear_saved()
             self.assertEqual(cleared["source"], "env")
             self.assertEqual(store2.get_active()["cookies"]["datr"], "env_datr_1111")
+
+    def test_meta_ai_cookies_json_env_var(self):
+        sample_export = [
+            {
+                "domain": ".meta.ai",
+                "expirationDate": 1832188449.47,
+                "httpOnly": True,
+                "name": "datr",
+                "path": "/",
+                "sameSite": "lax",
+                "secure": True,
+                "value": "ENV_JSON_DATR_1111",
+            },
+            {
+                "domain": ".meta.ai",
+                "expirationDate": 1829476649.55,
+                "httpOnly": True,
+                "name": "ecto_1_sess",
+                "path": "/",
+                "sameSite": "lax",
+                "secure": True,
+                "value": "ENV_JSON_ECTO_2222",
+            },
+            {
+                "domain": ".meta.ai",
+                "httpOnly": False,
+                "name": "sidebar_state",
+                "path": "/",
+                "sameSite": None,
+                "secure": True,
+                "value": "true",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CookieStore(env={"META_AI_COOKIES_JSON": json.dumps(sample_export)}, data_dir=tmp)
+            self.assertTrue(store.is_configured())
+            st = store.get_public_status()
+            self.assertEqual(st["source"], "env")
+            self.assertEqual(st["cookie_count"], 3)
+            self.assertEqual(st["datr_hint"], "••••1111")
+            self.assertEqual(st["ecto_1_sess_expires_at"], 1829476649)
+            self.assertIn("sidebar_state", st["cookie_names"])
 
     def test_postgres_kv_persistence(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -448,15 +580,74 @@ class FastAPIServerTests(unittest.TestCase):
                     r_no_cookie = tc.post("/api/chat/start", headers=auth_x, json={"prompt": "Hi", "new_chat": True})
                     self.assertEqual(r_no_cookie.status_code, 401)
 
-                    # 4. Update cookies at runtime via POST /cookies
-                    r_ck = tc.post(
-                        "/cookies",
-                        headers=auth_x,
-                        json={"cookie_string": "datr=live_datr_9001; ecto_1_sess=live_ecto_9002"},
-                    )
+                    # 4. Update cookies at runtime via DIRECT Cookie-Editor JSON array body on POST /cookies
+                    cookie_editor_array = [
+                        {
+                            "domain": ".meta.ai",
+                            "expirationDate": 1832188449.470849,
+                            "hostOnly": False,
+                            "httpOnly": True,
+                            "name": "datr",
+                            "path": "/",
+                            "sameSite": "lax",
+                            "secure": True,
+                            "session": False,
+                            "storeId": None,
+                            "value": "live_datr_9001",
+                        },
+                        {
+                            "domain": ".meta.ai",
+                            "expirationDate": 1829476649.549638,
+                            "hostOnly": False,
+                            "httpOnly": True,
+                            "name": "ecto_1_sess",
+                            "path": "/",
+                            "sameSite": "lax",
+                            "secure": True,
+                            "session": False,
+                            "storeId": None,
+                            "value": "live_ecto_9002",
+                        },
+                        {
+                            "domain": ".meta.ai",
+                            "expirationDate": 1798021316.456021,
+                            "hostOnly": False,
+                            "httpOnly": True,
+                            "name": "rd_challenge",
+                            "path": "/",
+                            "sameSite": "lax",
+                            "secure": True,
+                            "session": False,
+                            "storeId": None,
+                            "value": "live_rd_9003",
+                        },
+                        {
+                            "domain": ".meta.ai",
+                            "expirationDate": 1805405127,
+                            "hostOnly": False,
+                            "httpOnly": False,
+                            "name": "_fbp",
+                            "path": "/",
+                            "sameSite": "lax",
+                            "secure": False,
+                            "session": False,
+                            "storeId": None,
+                            "value": "fb.1.123456.7890",
+                        },
+                    ]
+                    r_ck = tc.post("/cookies", headers=auth_x, json=cookie_editor_array)
                     self.assertEqual(r_ck.status_code, 200)
                     self.assertTrue(r_ck.json()["configured"])
+                    self.assertEqual(r_ck.json()["cookie_count"], 4)
                     self.assertEqual(r_ck.json()["datr_hint"], "••••9001")
+                    self.assertEqual(r_ck.json()["ecto_1_sess_expires_at"], 1829476649)
+                    self.assertIn("rd_challenge", r_ck.json()["cookie_names"])
+                    self.assertEqual(len(store.get_active()["cookie_records"]), 4)
+
+                    # Also verify wrapped {"cookies": [...]} format works cleanly
+                    r_ck_wrap = tc.post("/cookies", headers=auth_x, json={"cookies": cookie_editor_array})
+                    self.assertEqual(r_ck_wrap.status_code, 200)
+                    self.assertEqual(r_ck_wrap.json()["cookie_count"], 4)
 
                     # 5. Async chat job flow (exact whatsapp-ai-agent-heroku contract!)
                     r_start = tc.post(
