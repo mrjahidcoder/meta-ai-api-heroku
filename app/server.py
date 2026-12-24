@@ -36,6 +36,14 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from media_utils import (
+    MAX_ATTACHMENTS_PER_REQUEST,
+    MAX_UPLOAD_BYTES,
+    UploadedMediaStore,
+    default_prompt_for_attachments,
+    is_ffmpeg_available,
+    prepare_attachment_file,
+)
 from metaai_client import (
     MetaAIAuthError,
     MetaAICDPClient,
@@ -88,9 +96,11 @@ _API_CORS_EXACT = frozenset({
     "/reset",
     "/chat",
     "/chat/start",
+    "/chat/start-media",
     "/chat/upload",
     "/chat/upload/start",
     "/chat/cancel",
+    "/upload",
     "/image",
     "/generate-image",
     "/cookies",
@@ -134,12 +144,13 @@ class _APICORSMiddleware:
         await self.app(scope, receive, send)
 
 
-MAX_UPLOAD_FILES = 10
-MAX_UPLOAD_FILE_BYTES = 20 * 1024 * 1024
-MAX_UPLOAD_TOTAL_BYTES = 30 * 1024 * 1024
+MAX_UPLOAD_FILES = MAX_ATTACHMENTS_PER_REQUEST
+MAX_UPLOAD_FILE_BYTES = MAX_UPLOAD_BYTES
+MAX_UPLOAD_TOTAL_BYTES = 50 * 1024 * 1024
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _DATA_URL_RE = re.compile(r"^data:([^;,]+)?(?:;base64)?,(.*)$", re.DOTALL)
+_upload_store = UploadedMediaStore()
 
 _HOP_BY_HOP = frozenset({
     "connection",
@@ -393,22 +404,36 @@ def _sanitize_filename(raw_name: str, mime_type: Optional[str], index: int, used
     return candidate
 
 
-def _materialize_json_files(files: Optional[List["FileInput"]]) -> Tuple[List[str], Optional[str]]:
-    if not files:
-        return [], None
-    if len(files) > MAX_UPLOAD_FILES:
+def _materialize_json_files(
+    files: Optional[List["FileInput"]],
+    attachment_ids: Optional[List[str]] = None,
+) -> Tuple[List[str], List[Dict[str, Any]], Optional[str]]:
+    inline_items = list(files or [])
+    att_ids = [str(a).strip() for a in (attachment_ids or []) if str(a).strip()]
+    if not inline_items and not att_ids:
+        return [], [], None
+    if len(inline_items) + len(att_ids) > MAX_UPLOAD_FILES:
         raise ValueError(f"Too many files (max {MAX_UPLOAD_FILES}).")
     tmp_dir = tempfile.mkdtemp(prefix="metaai-upload-")
     paths: List[str] = []
+    metas: List[Dict[str, Any]] = []
     used_names: set = set()
     total_bytes = 0
     try:
-        for idx, item in enumerate(files):
+        if att_ids:
+            copied = _upload_store.copy_to_dir(att_ids, tmp_dir)
+            for rec in copied:
+                total_bytes += int(rec.get("size_bytes") or 0)
+                if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
+                    raise ValueError(f"Total upload size exceeds max of {MAX_UPLOAD_TOTAL_BYTES // (1024 * 1024)} MB.")
+                paths.append(rec["path"])
+                metas.append(rec)
+        for idx, item in enumerate(inline_items):
             has_b64 = item.data_base64 is not None
             has_text = item.content_text is not None
             if not has_b64 and not has_text:
                 raise ValueError(f"File '{item.filename}' must include either 'data_base64' or 'content_text'.")
-            mime = (item.mime_type or "").strip() or None
+            mime = (item.mime_type or "").strip() or ""
             if has_b64:
                 raw_b64 = (item.data_base64 or "").strip()
                 m = _DATA_URL_RE.match(raw_b64)
@@ -437,47 +462,55 @@ def _materialize_json_files(files: Optional[List["FileInput"]]) -> Tuple[List[st
             total_bytes += len(data)
             if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
                 raise ValueError(f"Total upload size exceeds max of {MAX_UPLOAD_TOTAL_BYTES // (1024 * 1024)} MB.")
-            safe_name = _sanitize_filename(item.filename, mime, idx, used_names)
-            out_path = os.path.join(tmp_dir, safe_name)
-            with open(out_path, "wb") as f:
-                f.write(data)
-            paths.append(out_path)
-        return paths, tmp_dir
+            safe_name = _sanitize_filename(item.filename, mime or None, idx, used_names)
+            meta = prepare_attachment_file(data, filename=safe_name, mime_type=mime, target_dir=tmp_dir)
+            paths.append(meta["path"])
+            metas.append(meta)
+        return paths, metas, tmp_dir
     except Exception:
         _cleanup_temp_dir(tmp_dir)
         raise
 
 
-async def _materialize_upload_files(uploads: List[UploadFile]) -> Tuple[List[str], Optional[str]]:
+async def _materialize_upload_files(uploads: List[UploadFile]) -> Tuple[List[str], List[Dict[str, Any]], Optional[str]]:
     if not uploads:
-        return [], None
+        return [], [], None
     if len(uploads) > MAX_UPLOAD_FILES:
         raise ValueError(f"Too many files (max {MAX_UPLOAD_FILES}).")
     tmp_dir = tempfile.mkdtemp(prefix="metaai-upload-")
     paths: List[str] = []
+    metas: List[Dict[str, Any]] = []
     used_names: set = set()
     total_bytes = 0
     try:
         for idx, upload in enumerate(uploads):
-            safe_name = _sanitize_filename(upload.filename or "", upload.content_type, idx, used_names)
-            out_path = os.path.join(tmp_dir, safe_name)
+            safe_name = _sanitize_filename(upload.filename or f"upload_{idx}", upload.content_type, idx, used_names)
+            chunks: List[bytes] = []
             file_bytes = 0
-            with open(out_path, "wb") as f:
-                while True:
-                    chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    file_bytes += len(chunk)
-                    total_bytes += len(chunk)
-                    if file_bytes > MAX_UPLOAD_FILE_BYTES:
-                        raise ValueError(f"File '{upload.filename}' exceeds max size of {MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MB.")
-                    if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
-                        raise ValueError(f"Total upload size exceeds max of {MAX_UPLOAD_TOTAL_BYTES // (1024 * 1024)} MB.")
-                    f.write(chunk)
+            while True:
+                chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                file_bytes += len(chunk)
+                total_bytes += len(chunk)
+                if file_bytes > MAX_UPLOAD_FILE_BYTES:
+                    raise ValueError(f"File '{upload.filename}' exceeds max size of {MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MB.")
+                if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
+                    raise ValueError(f"Total upload size exceeds max of {MAX_UPLOAD_TOTAL_BYTES // (1024 * 1024)} MB.")
+                chunks.append(chunk)
             if file_bytes == 0:
                 raise ValueError(f"File '{upload.filename}' is empty.")
-            paths.append(out_path)
-        return paths, tmp_dir
+            raw_data = b"".join(chunks)
+            meta = await asyncio.to_thread(
+                prepare_attachment_file,
+                raw_data,
+                safe_name,
+                upload.content_type or "",
+                tmp_dir,
+            )
+            paths.append(meta["path"])
+            metas.append(meta)
+        return paths, metas, tmp_dir
     except Exception:
         _cleanup_temp_dir(tmp_dir)
         raise
@@ -867,6 +900,7 @@ async def lifespan(app: FastAPI):
     if _http_client is not None:
         await _http_client.aclose()
         _http_client = None
+    _upload_store.clear_all()
     _executor.submit(_shutdown_client).result()
     _executor.shutdown(wait=True)
 
@@ -898,6 +932,8 @@ class PromptRequest(BaseModel):
     conversation_id: Optional[str] = None
     timeout: Optional[int] = Field(None, ge=5, le=3600)
     files: Optional[List[FileInput]] = None
+    attachments: Optional[List[FileInput]] = None
+    attachment_ids: Optional[List[str]] = None
     include_images: bool = True
     image_format: str = "original"
 
@@ -921,6 +957,8 @@ def list_models(_=Depends(verify_api_key)):
         "models": KNOWN_MODES,
         "examples": KNOWN_MODES,
         "default": DEFAULT_META_MODE,
+        "supports_media_upload": True,
+        "supported_media": ["image", "video", "audio", "document"],
         "note": "Pass 'instant' (fast) or 'thinking' (deeper reasoning), or omit to keep the active mode.",
     }
 
@@ -948,6 +986,8 @@ async def health():
         "cookies_source": auth["cookies_source"],
         "session_backend": _session_store.remote_backend,
         "default_mode": DEFAULT_META_MODE,
+        "media_upload_supported": True,
+        "ffmpeg_available": is_ffmpeg_available(),
     }
 
 
@@ -1296,21 +1336,65 @@ def _enqueue_job(
     return {"ok": True, "job_id": job_id, "status": "queued"}
 
 
+@app.post("/upload")
+@app.post("/api/upload")
+async def upload_media(
+    file: UploadFile = File(...),
+    _=Depends(verify_api_key),
+):
+    chunks: List[bytes] = []
+    total = 0
+    try:
+        while True:
+            chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_UPLOAD_FILE_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"File '{file.filename or 'upload'}' exceeds {MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MB limit.",
+                )
+            chunks.append(chunk)
+    finally:
+        try:
+            await file.close()
+        except Exception:
+            pass
+    raw = b"".join(chunks)
+    if not raw:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    try:
+        meta = await asyncio.to_thread(
+            _upload_store.save,
+            raw,
+            file.filename or "attachment",
+            file.content_type or "",
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, "success": True, **meta}
+
+
 @app.post("/chat/start", status_code=202)
 @app.post("/api/chat/start", status_code=202)
 @app.post("/api/image/start", status_code=202)
 def chat_start(req: PromptRequest, _=Depends(verify_api_key)):
     prompt = (req.prompt if req.prompt is not None else req.message) or ""
-    if not prompt.strip() and not req.files:
-        raise HTTPException(status_code=400, detail="Provide a prompt or at least one file.")
+    combined_files = list(req.files or []) + list(req.attachments or [])
+    att_ids = list(req.attachment_ids or [])
+    if not prompt.strip() and not combined_files and not att_ids:
+        raise HTTPException(status_code=400, detail="Provide a prompt or at least one media file.")
     try:
-        file_paths, tmp_dir = _materialize_json_files(req.files)
+        file_paths, metas, tmp_dir = _materialize_json_files(combined_files, att_ids)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    if not prompt.strip() and metas:
+        prompt = default_prompt_for_attachments(metas)
     new_chat = bool(req.new_chat) if req.new_chat is not None else bool(req.new_conversation)
     chat_ref = req.chat_url or req.conversation_id
     eff_model = _resolve_model_arg(req.model, req.thinking_mode)
-    return _enqueue_job(
+    res = _enqueue_job(
         prompt=prompt,
         model=eff_model,
         new_chat=new_chat,
@@ -1321,6 +1405,8 @@ def chat_start(req: PromptRequest, _=Depends(verify_api_key)):
         image_format=req.image_format,
         tmp_dir=tmp_dir,
     )
+    res["attachment_count"] = len(file_paths)
+    return res
 
 
 @app.get("/chat/jobs/{job_id}")
@@ -1451,8 +1537,10 @@ async def _await_prompt_or_disconnect(
 @app.post("/generate-image")
 async def chat(req: PromptRequest, request: Request, _=Depends(verify_api_key)):
     prompt = (req.prompt if req.prompt is not None else req.message) or ""
-    if not prompt.strip() and not req.files:
-        raise HTTPException(status_code=400, detail="Provide a prompt or at least one file.")
+    combined_files = list(req.files or []) + list(req.attachments or [])
+    att_ids = list(req.attachment_ids or [])
+    if not prompt.strip() and not combined_files and not att_ids:
+        raise HTTPException(status_code=400, detail="Provide a prompt or at least one media file.")
     new_chat = bool(req.new_chat) if req.new_chat is not None else bool(req.new_conversation)
     chat_ref = req.chat_url or req.conversation_id
     eff_model = _resolve_model_arg(req.model, req.thinking_mode)
@@ -1461,7 +1549,9 @@ async def chat(req: PromptRequest, request: Request, _=Depends(verify_api_key)):
     submitted = False
     cancel_event = threading.Event()
     try:
-        file_paths, tmp_dir = _materialize_json_files(req.files)
+        file_paths, metas, tmp_dir = await asyncio.to_thread(_materialize_json_files, combined_files, att_ids)
+        if not prompt.strip() and metas:
+            prompt = default_prompt_for_attachments(metas)
         loop = asyncio.get_running_loop()
         fut = loop.run_in_executor(
             _executor,
@@ -1493,12 +1583,31 @@ async def chat(req: PromptRequest, request: Request, _=Depends(verify_api_key)):
             _cleanup_temp_dir(tmp_dir)
 
 
-def _validate_timeout_form(timeout: Optional[int]) -> Optional[int]:
+def _validate_timeout_form(timeout: Optional[Union[int, str]]) -> Optional[int]:
     if timeout is None:
         return None
+    if isinstance(timeout, str):
+        s = timeout.strip()
+        if not s:
+            return None
+        try:
+            timeout = int(s)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="timeout must be an integer between 5 and 3600.")
     if timeout < 5 or timeout > 3600:
         raise HTTPException(status_code=400, detail="timeout must be between 5 and 3600 seconds.")
     return timeout
+
+
+def _parse_optional_bool_form(raw: Optional[str]) -> Optional[bool]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes"):
+        return True
+    if low in ("0", "false", "no"):
+        return False
+    return None
 
 
 @app.post("/chat/upload")
@@ -1507,9 +1616,11 @@ async def chat_upload(
     request: Request,
     prompt: str = Form(""),
     model: Optional[str] = Form(None),
+    thinking_mode: Optional[str] = Form(None),
     new_chat: bool = Form(False),
     chat_url: Optional[str] = Form(None),
-    timeout: Optional[int] = Form(None),
+    conversation_id: Optional[str] = Form(None),
+    timeout: Optional[str] = Form(None),
     include_images: bool = Form(True),
     image_format: str = Form("original"),
     files: List[UploadFile] = File(default=[]),
@@ -1522,15 +1633,16 @@ async def chat_upload(
     submitted = False
     cancel_event = threading.Event()
     try:
-        file_paths, tmp_dir = await _materialize_upload_files(files)
+        file_paths, metas, tmp_dir = await _materialize_upload_files(files)
+        eff_prompt = prompt if (prompt or "").strip() else (default_prompt_for_attachments(metas) if metas else "")
         loop = asyncio.get_running_loop()
         fut = loop.run_in_executor(
             _executor,
             _run_prompt,
-            prompt,
-            _resolve_model_arg(model, None),
+            eff_prompt,
+            _resolve_model_arg(model, _parse_optional_bool_form(thinking_mode)),
             new_chat,
-            chat_url,
+            (chat_url or conversation_id or "").strip() or None,
             validated_timeout,
             file_paths,
             include_images,
@@ -1556,12 +1668,16 @@ async def chat_upload(
 
 @app.post("/chat/upload/start", status_code=202)
 @app.post("/api/chat/upload/start", status_code=202)
+@app.post("/chat/start-media", status_code=202)
+@app.post("/api/chat/start-media", status_code=202)
 async def chat_upload_start(
     prompt: str = Form(""),
     model: Optional[str] = Form(None),
+    thinking_mode: Optional[str] = Form(None),
     new_chat: bool = Form(False),
     chat_url: Optional[str] = Form(None),
-    timeout: Optional[int] = Form(None),
+    conversation_id: Optional[str] = Form(None),
+    timeout: Optional[str] = Form(None),
     include_images: bool = Form(True),
     image_format: str = Form("original"),
     files: List[UploadFile] = File(default=[]),
@@ -1571,20 +1687,23 @@ async def chat_upload_start(
     if not (prompt or "").strip() and not files:
         raise HTTPException(status_code=400, detail="Provide a prompt or at least one file.")
     try:
-        file_paths, tmp_dir = await _materialize_upload_files(files)
+        file_paths, metas, tmp_dir = await _materialize_upload_files(files)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return _enqueue_job(
-        prompt=prompt,
-        model=_resolve_model_arg(model, None),
+    eff_prompt = prompt if (prompt or "").strip() else (default_prompt_for_attachments(metas) if metas else "")
+    res = _enqueue_job(
+        prompt=eff_prompt,
+        model=_resolve_model_arg(model, _parse_optional_bool_form(thinking_mode)),
         new_chat=new_chat,
-        chat_url=chat_url,
+        chat_url=(chat_url or conversation_id or "").strip() or None,
         timeout=validated_timeout,
         file_paths=file_paths,
         include_images=include_images,
         image_format=image_format,
         tmp_dir=tmp_dir,
     )
+    res["attachment_count"] = len(file_paths)
+    return res
 
 
 def _ws_backend_url(path: str, query: str) -> str:

@@ -206,7 +206,7 @@ SNAPSHOT_JS = r"""
         const seen = new Set();
         if (!root) return out;
         for (const el of root.querySelectorAll(MEDIA_SEL)) {
-            if (el.closest('nav, [data-slot="sidebar"]')) continue;
+            if (el.closest('nav, [data-slot="sidebar"], [data-message-role="user"], [data-testid="user-message"], [data-slot="composer-input"], form')) continue;
             const src = el.getAttribute('src') || el.getAttribute('href') || '';
             if (!src) continue;
             if (requireLarge && el.tagName === 'IMG') {
@@ -1041,7 +1041,50 @@ class MetaAICDPClient:
             self._active_mode = target
         return self._active_mode or target
 
-    def _attach_files(self, file_paths: List[str]) -> None:
+    def _composer_upload_state(self) -> Dict[str, Any]:
+        """Inspect Meta AI composer for upload spinners, attachment previews, Send status, or error alerts."""
+        try:
+            val = self._eval(
+                r"""
+                (() => {
+                    const composer =
+                        document.querySelector('[data-testid="composer-add-attachment-button"]')?.closest('form') ||
+                        document.querySelector('[data-testid="composer-input"]')?.closest('form') ||
+                        document.querySelector('[data-testid="composer-add-attachment-button"]')?.parentElement?.parentElement?.parentElement?.parentElement ||
+                        document.body;
+                    const busySpinners = Array.from(composer.querySelectorAll(
+                        '[role="progressbar"], [aria-busy="true"], [data-testid*="upload" i][data-testid*="loading" i], [data-testid*="spinner" i], [class*="animate-spin"]'
+                    )).filter(el => el && el.offsetParent !== null && !el.closest('[role="feed"]'));
+                    const previews = Array.from(composer.querySelectorAll(
+                        'img[src^="blob:"], img[src^="data:"], video[src^="blob:"], button[aria-label*="Remove" i], button[aria-label*="Delete" i], [data-testid*="attachment" i]:not([data-testid="composer-add-attachment-button"])'
+                    )).filter(el => el && el.offsetParent !== null && !el.closest('[role="feed"]'));
+                    const sendBtn = document.querySelector('button[data-testid="composer-send-button"], button[aria-label="Send"]');
+                    const sendEnabled = Boolean(sendBtn && sendBtn.offsetParent !== null && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
+                    const alertEl = Array.from(document.querySelectorAll('[role="alert"]'))
+                        .find(el => el && el.offsetParent !== null && /upload|file|format|size|attach|unsupported|failed/i.test(el.innerText || ''));
+                    return {
+                        uploading: busySpinners.length > 0,
+                        previewCount: previews.length,
+                        sendEnabled,
+                        errorText: alertEl ? (alertEl.innerText || '').trim().slice(0, 300) : '',
+                    };
+                })()
+                """,
+                timeout=6.0,
+            )
+            if isinstance(val, dict):
+                return val
+        except Exception:
+            pass
+        return {"uploading": False, "previewCount": 0, "sendEnabled": False, "errorText": ""}
+
+    def _attach_files(
+        self,
+        file_paths: List[str],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        timeout: float = 60.0,
+    ) -> None:
         if not file_paths:
             return
         assert self._cdp is not None
@@ -1049,26 +1092,64 @@ class MetaAICDPClient:
         if not abs_paths:
             return
 
+        pre_state = self._composer_upload_state()
+        pre_previews = int(pre_state.get("previewCount") or 0)
+
+        attachment_selectors = (
+            'div:has(> div > button[data-testid="composer-add-attachment-button"]) > input[type="file"]',
+            'div:has(button[data-testid="composer-add-attachment-button"]) input[type="file"]',
+            'div:has(button[aria-label="Add attachment"]) input[type="file"]',
+            'input[type="file"][accept*="video/mp4"]',
+            'input[type="file"][accept*="image/jpeg"]',
+            'input[type="file"]',
+        )
+
         def _find_file_input_node() -> Optional[int]:
             doc = self._cdp.call("DOM.getDocument", {"depth": -1, "pierce": True}, timeout=10.0)
             root_id = (doc.get("root") or {}).get("nodeId")
             if not root_id:
                 return None
-            res = self._cdp.call(
-                "DOM.querySelector",
-                {"nodeId": root_id, "selector": 'input[type="file"]'},
-                timeout=8.0,
-            )
-            nid = int(res.get("nodeId") or 0)
-            return nid if nid > 0 else None
+            for sel in attachment_selectors:
+                try:
+                    res = self._cdp.call(
+                        "DOM.querySelectorAll",
+                        {"nodeId": root_id, "selector": sel},
+                        timeout=8.0,
+                    )
+                    for nid in res.get("nodeIds") or []:
+                        if int(nid or 0) <= 0:
+                            continue
+                        try:
+                            resolved = self._cdp.call("DOM.resolveNode", {"nodeId": int(nid)}, timeout=5.0)
+                            oid = (resolved.get("object") or {}).get("objectId")
+                            if oid:
+                                chk = self._cdp.call(
+                                    "Runtime.callFunctionOn",
+                                    {
+                                        "objectId": oid,
+                                        "functionDeclaration": 'function(){ return Boolean(this.closest(\'[data-slot="logged-out-composer-input"], [data-slot="logged-out-composer-controls"]\')); }',
+                                        "returnByValue": True,
+                                    },
+                                    timeout=5.0,
+                                )
+                                if (chk.get("result") or {}).get("value") is True:
+                                    continue
+                        except Exception:
+                            pass
+                        return int(nid)
+                except Exception:
+                    continue
+            return None
 
         node_id = _find_file_input_node()
         if node_id is None:
-            # Click Meta AI's attach/upload button to reveal file input if mounted lazily
+            # Click Meta AI's exact Add attachment button to mount the file input if lazy
             self._eval(
                 r"""
                 (() => {
                     const btn = document.querySelector(
+                        'button[data-testid="composer-add-attachment-button"], ' +
+                        'button[aria-label="Add attachment"], ' +
                         'button[aria-label*="Upload" i], button[aria-label*="Attach" i], ' +
                         'button[aria-label*="Add photo" i], button[data-testid*="attach" i], button[data-testid*="upload" i]'
                     );
@@ -1078,65 +1159,101 @@ class MetaAICDPClient:
                 timeout=5.0,
                 user_gesture=True,
             )
-            time.sleep(0.4)
+            time.sleep(0.45)
             node_id = _find_file_input_node()
 
         if node_id is None:
-            raise RuntimeError("Could not find file upload input on Meta AI composer.")
+            self._check_auth()
+            raise RuntimeError(
+                "Could not find Meta AI attachment input (`composer-add-attachment-button` / `input[type=file]`)."
+            )
 
         self._cdp.call("DOM.setFileInputFiles", {"nodeId": node_id, "files": abs_paths}, timeout=15.0)
-        time.sleep(1.2)
 
-    def _fill_and_submit(self, prompt: str) -> None:
+        # Wait for Meta AI to ingest/upload the attached media (especially larger videos/audio MP4)
+        deadline = time.monotonic() + max(10.0, min(120.0, float(timeout or 60.0)))
+        saw_activity = False
+        settled_polls = 0
+        min_wait_until = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if cancel_event and cancel_event.is_set():
+                raise RequestCancelledError("Request cancelled while uploading media attachment.")
+            time.sleep(0.4)
+            st = self._composer_upload_state()
+            err_txt = str(st.get("errorText") or "").strip()
+            if err_txt:
+                raise RuntimeError(f"Meta AI rejected media attachment: {err_txt}")
+            uploading = bool(st.get("uploading"))
+            previews = int(st.get("previewCount") or 0)
+            send_enabled = bool(st.get("sendEnabled"))
+            if uploading or previews > pre_previews or send_enabled:
+                saw_activity = True
+            if not uploading and time.monotonic() >= min_wait_until:
+                if saw_activity and (previews > pre_previews or send_enabled):
+                    settled_polls += 1
+                    if settled_polls >= 2:
+                        break
+                elif not saw_activity and time.monotonic() >= min_wait_until + 2.5:
+                    break
+            else:
+                settled_polls = 0
+
+    def _fill_and_submit(
+        self,
+        prompt: str,
+        *,
+        has_attachments: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
         assert self._cdp is not None
         clean_prompt = str(prompt or "").replace("\r\n", "\n").replace("\r", "\n")
 
-        box = self._eval(
-            r"""
-            (() => {
-                const sels = [
-                    'div[data-testid="composer-input"][role="textbox"]',
-                    'div[data-testid="composer-input"][contenteditable="true"]',
-                    '[data-testid="composer-input"][contenteditable="true"]',
-                    '[data-lexical-editor="true"][contenteditable="true"]',
-                    'div[contenteditable="true"][role="textbox"]',
-                    '[data-slot="composer-input"] [contenteditable="true"]',
-                    '[data-slot="composer-input"] textarea',
-                ];
-                for (const sel of sels) {
-                    for (const el of document.querySelectorAll(sel)) {
-                        if (!el || el.offsetParent === null) continue;
-                        if (el.closest('[data-slot="logged-out-composer-input"]')) continue;
-                        el.scrollIntoView({ block: 'center', inline: 'nearest' });
-                        const r = el.getBoundingClientRect();
-                        if (r.width < 10 || r.height < 10) continue;
-                        return {
-                            selector: sel,
-                            x: r.left + Math.min(r.width / 2, 120),
-                            y: r.top + r.height / 2,
-                            hasText: Boolean((el.innerText || el.value || '').trim()),
-                        };
+        if clean_prompt.strip():
+            box = self._eval(
+                r"""
+                (() => {
+                    const sels = [
+                        'div[data-testid="composer-input"][role="textbox"]',
+                        'div[data-testid="composer-input"][contenteditable="true"]',
+                        '[data-testid="composer-input"][contenteditable="true"]',
+                        '[data-lexical-editor="true"][contenteditable="true"]',
+                        'div[contenteditable="true"][role="textbox"]',
+                        '[data-slot="composer-input"] [contenteditable="true"]',
+                        '[data-slot="composer-input"] textarea',
+                    ];
+                    for (const sel of sels) {
+                        for (const el of document.querySelectorAll(sel)) {
+                            if (!el || el.offsetParent === null) continue;
+                            if (el.closest('[data-slot="logged-out-composer-input"]')) continue;
+                            el.scrollIntoView({ block: 'center', inline: 'nearest' });
+                            const r = el.getBoundingClientRect();
+                            if (r.width < 10 || r.height < 10) continue;
+                            return {
+                                selector: sel,
+                                x: r.left + Math.min(r.width / 2, 120),
+                                y: r.top + r.height / 2,
+                                hasText: Boolean((el.innerText || el.value || '').trim()),
+                            };
+                        }
                     }
-                }
-                return null;
-            })()
-            """,
-            timeout=8.0,
-        )
-        if not isinstance(box, dict):
-            self._check_auth()
-            raise RuntimeError(f"Could not locate visible Meta AI Lexical composer on {self.current_url_safe()}.")
+                    return null;
+                })()
+                """,
+                timeout=8.0,
+            )
+            if not isinstance(box, dict):
+                self._check_auth()
+                raise RuntimeError(f"Could not locate visible Meta AI Lexical composer on {self.current_url_safe()}.")
 
-        # Real CDP mouse click pierces Meta AI's placeholder overlay cleanly
-        self._cdp_click_point(float(box["x"]), float(box["y"]))
-        time.sleep(0.12)
+            # Real CDP mouse click pierces Meta AI's placeholder overlay cleanly
+            self._cdp_click_point(float(box["x"]), float(box["y"]))
+            time.sleep(0.12)
 
-        if box.get("hasText"):
-            self._cdp_key("a", "KeyA", 65, modifiers=2)  # Ctrl+A
-            self._cdp_key("Backspace", "Backspace", 8, modifiers=0)
-            time.sleep(0.08)
+            if box.get("hasText"):
+                self._cdp_key("a", "KeyA", 65, modifiers=2)  # Ctrl+A
+                self._cdp_key("Backspace", "Backspace", 8, modifiers=0)
+                time.sleep(0.08)
 
-        if clean_prompt:
             lines = clean_prompt.split("\n")
             for idx, line in enumerate(lines):
                 if line:
@@ -1144,10 +1261,12 @@ class MetaAICDPClient:
                 if idx < len(lines) - 1:
                     self._cdp_key("Enter", "Enter", 13, modifiers=8)  # Shift+Enter
 
-        # Wait up to 2.5s for Send button to enable after Lexical updates state
+        # Wait for Send button to enable (longer when large video/audio attachments finish uploading)
         send_pt = None
-        deadline = time.monotonic() + 2.5
+        deadline = time.monotonic() + (25.0 if has_attachments else 2.5)
         while time.monotonic() < deadline:
+            if cancel_event and cancel_event.is_set():
+                raise RequestCancelledError("Request cancelled while waiting for Send button.")
             pt = self._eval(
                 r"""
                 (() => {
@@ -1173,7 +1292,7 @@ class MetaAICDPClient:
             if isinstance(pt, dict):
                 send_pt = pt
                 break
-            time.sleep(0.15)
+            time.sleep(0.2 if has_attachments else 0.15)
 
         if send_pt is not None:
             self._cdp_click_point(float(send_pt["x"]), float(send_pt["y"]))
@@ -1222,6 +1341,7 @@ class MetaAICDPClient:
         prev_text: str,
         prev_main: str,
         prompt: str,
+        strict_assistant_media: bool = False,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[str, bool, int], None]] = None,
         on_phase: Optional[Callable[[str], None]] = None,
@@ -1263,8 +1383,8 @@ class MetaAICDPClient:
             new_bubble_urls = [
                 s for s in (snap.get("lastMediaUrls") or [])
                 if isinstance(s, str) and s not in existing_urls and is_media_url(s)
-            ]
-            new_page_urls = [
+            ] if (not strict_assistant_media or curr_count > prev_count) else []
+            new_page_urls = [] if strict_assistant_media else [
                 s for s in (snap.get("mediaUrls") or [])
                 if isinstance(s, str) and s not in existing_urls and is_media_url(s)
             ]
@@ -1289,8 +1409,8 @@ class MetaAICDPClient:
                     b2 = [
                         s for s in (snap2.get("lastMediaUrls") or [])
                         if isinstance(s, str) and s not in existing_urls and is_media_url(s)
-                    ]
-                    p2 = [
+                    ] if (not strict_assistant_media or int(snap2.get("assistantCount") or 0) > prev_count) else []
+                    p2 = [] if strict_assistant_media else [
                         s for s in (snap2.get("mediaUrls") or [])
                         if isinstance(s, str) and s not in existing_urls and is_media_url(s)
                     ]
@@ -1322,7 +1442,11 @@ class MetaAICDPClient:
                     time.sleep(0.6)
                     recheck = self._snapshot_dom()
                     late_urls = [
-                        s for s in ((recheck.get("lastMediaUrls") or []) or (recheck.get("mediaUrls") or []))
+                        s for s in (
+                            (recheck.get("lastMediaUrls") or [])
+                            if strict_assistant_media
+                            else ((recheck.get("lastMediaUrls") or []) or (recheck.get("mediaUrls") or []))
+                        )
                         if isinstance(s, str) and s not in existing_urls and is_media_url(s)
                     ]
                     if late_urls:
@@ -1443,7 +1567,7 @@ class MetaAICDPClient:
                 if files:
                     if on_phase:
                         on_phase("attaching_files")
-                    self._attach_files(files)
+                    self._attach_files(files, cancel_event=cancel_event, timeout=min(90.0, max(30.0, float(timeout or 60))))
 
                 baseline = self._snapshot_dom()
                 existing_urls: Set[str] = set(baseline.get("mediaUrls") or [])
@@ -1453,7 +1577,7 @@ class MetaAICDPClient:
 
                 if on_phase:
                     on_phase("submitting")
-                self._fill_and_submit(prompt)
+                self._fill_and_submit(prompt, has_attachments=bool(files), cancel_event=cancel_event)
 
                 image_urls, text, code_blocks, timed_out = self._wait_for_response(
                     timeout=timeout,
@@ -1462,6 +1586,7 @@ class MetaAICDPClient:
                     prev_text=prev_text,
                     prev_main=prev_main,
                     prompt=prompt,
+                    strict_assistant_media=bool(files),
                     cancel_event=cancel_event,
                     on_progress=on_progress,
                     on_phase=on_phase,

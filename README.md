@@ -6,7 +6,7 @@ Built on the exact same battle-tested browser-based architecture as `ai-studio-a
 - **Live noVNC Login (`/`):** Open your Heroku URL, sign into `https://www.meta.ai/` directly in real Google Chrome (email, Facebook, Instagram, 2FA — no Cookie-Editor needed!).
 - **Automatic Heroku Postgres Persistence:** Syncs encrypted Meta AI cookies (`datr`, `ecto_1_sess`, `abra_sess`, `rd_challenge`, etc.) every 15s + live encrypted Chrome auth profile snapshots so you stay logged in across daily Heroku restarts.
 - **Pure-Python CDP (Zero Playwright / Zero Node.js Overhead):** Drives Chrome directly over `127.0.0.1:9222`, with an automatic RAM watchdog (`MEMORY_LIMIT_MB=600`, `CHROME_JS_MAX_MB=256`, `CHROME_RENDERER_LIMIT=1`) and O(1) long-context DOM reading.
-- **Full Chat + Image Generation + Uploads:** Supports `instant` / `thinking` in-place mode switching, multi-conversation switching (`conversation_id` / `chat_url`), generated image extraction (`original`, `jpeg`, `webp`, `png` via Pillow), and file/image uploads (`/api/chat/upload`, `/api/chat/upload/start`).
+- **Full Chat + Image Generation + Media Uploads:** Supports `instant` / `thinking` in-place mode switching, multi-conversation switching (`conversation_id` / `chat_url`), generated image extraction (`original`, `jpeg`, `webp`, `png` via Pillow), and **image, video, audio/voice note (auto-converted to MP4 via `ffmpeg`), and document** uploads (`/api/chat/start-media`, `/api/chat/upload/start`, `/api/chat/upload`, `/upload`).
 - **100% Drop-In Compatible with `whatsapp-ai-agent-heroku`:** Works directly with the **Meta AI API** provider tab (text + automatic WhatsApp photo generation + per-contact `conversation_id`).
 
 ---
@@ -34,8 +34,9 @@ Built on the exact same battle-tested browser-based architecture as `ai-studio-a
 | `GET` | `/health` (`/healthz`) | No | Server, CDP, auth cookies, and session backend health check |
 | `POST` | `/chat` (`/api/chat`) | Yes | Send prompt (+ optional JSON `files`) and wait for reply (sync) |
 | `POST` | `/api/chat/start` (`/chat/start`) | Yes | Queue async prompt (202 Accepted) — recommended for long replies & image generation |
-| `POST` | `/api/chat/upload` (`/chat/upload`) | Yes | Send prompt + `multipart/form-data` files/images (sync) |
-| `POST` | `/api/chat/upload/start` (`/chat/upload/start`) | Yes | Queue prompt + `multipart/form-data` files/images (async) |
+| `POST` | `/api/chat/upload` (`/chat/upload`) | Yes | Send prompt + `multipart/form-data` images/videos/audio/docs (sync) |
+| `POST` | `/api/chat/start-media` (`/api/chat/upload/start`, `/chat/upload/start`) | Yes | Queue prompt + `multipart/form-data` images/videos/audio/docs (async — WhatsApp CRM compatible) |
+| `POST` | `/upload` (`/api/upload`) | Yes | Stage an image/video/audio/document file and return `attachment_id` for `/api/chat/start` |
 | `GET` | `/api/chat/jobs/{job_id}` (`/chat/jobs/{job_id}`) | Yes | Poll job status, `phase`, live `partial_text`, `image_count`, and final `result` (`?exclude_base64=true`) |
 | `GET` | `/api/chat/jobs/{job_id}/image/{index}` | Yes | Download generated image as binary bytes (`image/jpeg`, `image/webp`, `image/png`) |
 | `POST` | `/api/chat/cancel` (`/chat/cancel`) | Yes | Cancel active prompt immediately (`?force=true` closes CDP socket) |

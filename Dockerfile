@@ -43,6 +43,7 @@ RUN apt-get update && \
       tigervnc-tools \
       openbox \
       xclip \
+      ffmpeg \
       python3-pip \
       python3-venv \
       python3-websockify \
@@ -91,7 +92,7 @@ COPY app/ /app/
 RUN sed -i 's/\r$//' /entrypoint.sh /novnc-proxy.py && \
     chmod 0755 /entrypoint.sh /novnc-proxy.py && \
     chmod -R a+rX /opt/novnc /etc/opt/chrome /app && \
-    python3 -m py_compile /novnc-proxy.py /app/session_store.py /app/profile_sync.py /app/metaai_client.py /app/server.py && \
+    python3 -m py_compile /novnc-proxy.py /app/session_store.py /app/profile_sync.py /app/media_utils.py /app/metaai_client.py /app/server.py && \
     rm -rf /__pycache__ /app/__pycache__ && \
     python3 -c "from websockify.websocketproxy import ProxyRequestHandler, WebSocketProxy"
 

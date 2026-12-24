@@ -38,7 +38,10 @@
 <main id="chat"></main>
 <div class="composer">
   <div class="composer-inner">
-    <textarea id="prompt" rows="1" placeholder="Ask Meta AI anything or ask to draw an image..."></textarea>
+    <input type="file" id="media-files" multiple accept="image/*,video/*,audio/*,.pdf,.docx,.doc,.xlsx,.xls,.txt,.md,.csv,.json" style="display:none;">
+    <button type="button" class="sec" id="attach-btn" title="Attach image, video, audio, or document">+</button>
+    <span id="file-badge" style="font-size:12px;color:var(--muted);display:none;"></span>
+    <textarea id="prompt" rows="1" placeholder="Ask Meta AI anything, attach audio/video/image, or ask to draw an image..."></textarea>
     <button type="button" id="send-btn">Send</button>
   </div>
 </div>
@@ -69,32 +72,63 @@
     return div;
   }
 
+  $('attach-btn').onclick = () => $('media-files').click();
+  $('media-files').onchange = () => {
+    const count = $('media-files').files ? $('media-files').files.length : 0;
+    $('file-badge').style.display = count ? 'inline' : 'none';
+    $('file-badge').textContent = count ? (count + ' file' + (count > 1 ? 's' : '')) : '';
+  };
+
   async function send() {
     const base = $('base-url').value.trim().replace(/\/+$/, '');
     const key = $('api-key').value.trim();
     const prompt = $('prompt').value.trim();
-    if (!base || !prompt) return;
+    const selectedFiles = $('media-files').files ? Array.from($('media-files').files) : [];
+    if (!base || (!prompt && !selectedFiles.length)) return;
     $('prompt').value = '';
+    $('media-files').value = '';
+    $('file-badge').style.display = 'none';
+    $('file-badge').textContent = '';
     $('send-btn').disabled = true;
 
-    addBubble('user', prompt);
-    const aiDiv = addBubble('ai', 'Queued...');
-    const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
-    if (key) headers['X-API-Key'] = key;
+    const userLabel = selectedFiles.length
+      ? (prompt ? (prompt + '\n[' + selectedFiles.map(f => f.name).join(', ') + ']') : ('[' + selectedFiles.map(f => f.name).join(', ') + ']'))
+      : prompt;
+    addBubble('user', userLabel);
+    const aiDiv = addBubble('ai', selectedFiles.length ? 'Uploading media...' : 'Queued...');
+    const authHeaders = { Accept: 'application/json' };
+    if (key) authHeaders['X-API-Key'] = key;
 
     try {
-      const startRes = await fetch(base + '/api/chat/start', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          prompt,
-          model: $('mode').value,
-          new_chat: !hasTurn,
-          chat_url: convId,
-          include_images: true,
-          image_format: 'jpeg',
-        }),
-      });
+      let startRes;
+      if (selectedFiles.length) {
+        const fd = new FormData();
+        fd.append('prompt', prompt);
+        fd.append('model', $('mode').value);
+        fd.append('new_chat', !hasTurn ? 'true' : 'false');
+        if (convId) fd.append('chat_url', convId);
+        fd.append('include_images', 'true');
+        fd.append('image_format', 'jpeg');
+        for (const f of selectedFiles) fd.append('files', f, f.name);
+        startRes = await fetch(base + '/api/chat/start-media', {
+          method: 'POST',
+          headers: authHeaders,
+          body: fd,
+        });
+      } else {
+        startRes = await fetch(base + '/api/chat/start', {
+          method: 'POST',
+          headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders),
+          body: JSON.stringify({
+            prompt,
+            model: $('mode').value,
+            new_chat: !hasTurn,
+            chat_url: convId,
+            include_images: true,
+            image_format: 'jpeg',
+          }),
+        });
+      }
       const startData = await startRes.json().catch(() => ({}));
       if (!startRes.ok || !startData.job_id) {
         aiDiv.textContent = 'Error (HTTP ' + startRes.status + '): ' + (startData.detail || JSON.stringify(startData));
@@ -103,7 +137,7 @@
 
       for (let i = 0; i < 180; i++) {
         await new Promise(r => setTimeout(r, 1200));
-        const pr = await fetch(base + '/api/chat/jobs/' + encodeURIComponent(startData.job_id) + '?exclude_base64=true', { headers });
+        const pr = await fetch(base + '/api/chat/jobs/' + encodeURIComponent(startData.job_id) + '?exclude_base64=true', { headers: authHeaders });
         const job = await pr.json().catch(() => ({}));
         if (job.partial_text) aiDiv.textContent = job.partial_text;
         else aiDiv.textContent = 'Working [' + (job.phase || job.status) + ']...';
@@ -119,7 +153,7 @@
           if (Array.isArray(res.images)) {
             for (const im of res.images) {
               if (!im || !im.url || im.evicted) continue;
-              const ir = await fetch(base + im.url, { headers });
+              const ir = await fetch(base + im.url, { headers: authHeaders });
               if (ir.ok) {
                 const img = document.createElement('img');
                 img.src = URL.createObjectURL(await ir.blob());
