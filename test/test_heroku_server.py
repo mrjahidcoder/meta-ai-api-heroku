@@ -18,6 +18,14 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from metaai_api.exceptions import AuthenticationError, CancelledError, TimeoutError as MetaAITimeoutError
+from metaai_api.media_utils import (
+    UploadedMediaStore,
+    classify_media_kind,
+    default_prompt_for_attachments,
+    prepare_attachment_file,
+    sanitize_filename,
+    sniff_mime,
+)
 from metaai_api.playwright_backend import PlaywrightBackend, SNAPSHOT_JS
 from metaai_api.storage import CookieStore, _normalize_pg_dsn
 from metaai_api.utils import (
@@ -99,6 +107,7 @@ class FakeMetaAIClient:
             "new_conversation": new_conversation,
             "conversation_id": conversation_id,
             "thinking_mode": thinking_mode,
+            "attachments": list(kwargs.get("attachments") or []),
         })
         if self.fail_auth:
             raise AuthenticationError("Meta AI cookies expired.")
@@ -908,6 +917,161 @@ class FastAPIServerTests(unittest.TestCase):
                     r_del = tc.delete("/cookies", headers=auth_x)
                     self.assertEqual(r_del.status_code, 200)
                     self.assertFalse(r_del.json()["configured"])
+
+
+class MediaUploadTests(unittest.TestCase):
+    def test_sniff_mime_and_classify_media_kind(self):
+        fake_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 16
+        fake_mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00" + b"\x00" * 16
+        fake_ogg = b"OggS\x00\x02" + b"\x00" * 16
+        fake_mp3 = b"ID3\x03\x00" + b"\x00" * 16
+        fake_pdf = b"%PDF-1.7\n" + b"\x00" * 16
+
+        self.assertEqual(sniff_mime(fake_jpg, filename="pic.jpg"), "image/jpeg")
+        self.assertEqual(classify_media_kind("image/jpeg"), "image")
+
+        self.assertEqual(sniff_mime(fake_mp4, filename="clip.mp4"), "video/mp4")
+        self.assertEqual(classify_media_kind("video/mp4"), "video")
+
+        self.assertEqual(sniff_mime(fake_ogg, filename="voice.ogg"), "audio/ogg")
+        self.assertEqual(classify_media_kind("audio/ogg"), "audio")
+
+        self.assertEqual(sniff_mime(fake_mp3, filename="song.mp3"), "audio/mpeg")
+        self.assertEqual(classify_media_kind("audio/mpeg"), "audio")
+
+        self.assertEqual(sniff_mime(fake_pdf, filename="doc.pdf"), "application/pdf")
+        self.assertEqual(classify_media_kind("application/pdf"), "document")
+
+        self.assertEqual(sanitize_filename("../../evil/my photo.jpg"), "my_photo.jpg")
+
+    def test_prepare_image_video_and_audio_conversion(self):
+        fake_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 32
+        fake_mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00" + b"\x00" * 32
+        fake_ogg = b"OggS\x00\x02" + b"\x00" * 32
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img_meta = prepare_attachment_file(fake_jpg, filename="cat.jpg", mime_type="image/jpeg", target_dir=tmp)
+            self.assertEqual(img_meta["media_kind"], "image")
+            self.assertEqual(img_meta["mime_type"], "image/jpeg")
+            self.assertFalse(img_meta["converted"])
+            self.assertTrue(os.path.exists(img_meta["path"]))
+
+            vid_meta = prepare_attachment_file(fake_mp4, filename="demo.mp4", mime_type="video/mp4", target_dir=tmp)
+            self.assertEqual(vid_meta["media_kind"], "video")
+            self.assertEqual(vid_meta["mime_type"], "video/mp4")
+            self.assertFalse(vid_meta["converted"])
+            self.assertTrue(os.path.exists(vid_meta["path"]))
+
+            # Mock ffmpeg audio -> MP4 conversion
+            def fake_conv(src, dst):
+                with open(dst, "wb") as f:
+                    f.write(fake_mp4)
+
+            with mock.patch("metaai_api.media_utils._convert_audio_to_mp4", side_effect=fake_conv) as conv_mock:
+                aud_meta = prepare_attachment_file(fake_ogg, filename="ptt-123.ogg", mime_type="audio/ogg; codecs=opus", target_dir=tmp)
+            conv_mock.assert_called_once()
+            self.assertEqual(aud_meta["media_kind"], "audio")
+            self.assertEqual(aud_meta["original_mime_type"], "audio/ogg")
+            self.assertEqual(aud_meta["mime_type"], "video/mp4")
+            self.assertTrue(aud_meta["converted"])
+            self.assertEqual(aud_meta["conversion_note"], "audio_to_mp4")
+            self.assertTrue(aud_meta["filename"].endswith(".mp4"))
+            self.assertIn("listen to this audio", default_prompt_for_attachments([aud_meta]).lower())
+
+    def test_uploaded_media_store_and_worker_attachment_cleanup(self):
+        fake_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            up_store = UploadedMediaStore(base_dir=os.path.join(tmp, "uploads"))
+            saved = up_store.save(fake_jpg, filename="pic.jpg", mime_type="image/jpeg")
+            self.assertTrue(saved["attachment_id"])
+
+            cookie_store = CookieStore(env={"META_AI_DATR": "d1", "META_AI_ECTO_1_SESS": "e1"}, data_dir=tmp)
+            created_clients: List[FakeMetaAIClient] = []
+            seen_paths_during_call: List[str] = []
+
+            def factory(cookies, token):
+                c = FakeMetaAIClient(cookies, token, delay=0.02)
+                orig_prompt = c.prompt
+
+                def spy_prompt(message, **kwargs):
+                    for p in kwargs.get("attachments") or []:
+                        seen_paths_during_call.append(p)
+                        assert os.path.exists(p), f"Attachment path must exist during prompt: {p}"
+                    return orig_prompt(message, **kwargs)
+
+                c.prompt = spy_prompt
+                created_clients.append(c)
+                return c
+
+            worker = BrowserWorker(cookie_store, client_factory=factory)
+            worker.upload_store = up_store
+            worker.start()
+            try:
+                # Job with empty prompt + inline image + staged attachment_id
+                job = worker.submit_job(
+                    "chat",
+                    {
+                        "prompt": "",
+                        "new_chat": True,
+                        "attachments": [{"filename": "inline.jpg", "mime_type": "image/jpeg", "data_bytes": fake_jpg}],
+                        "attachment_ids": [saved["attachment_id"]],
+                    },
+                )
+                worker.wait_for_job(job, timeout=10)
+                self.assertEqual(job.status, "done")
+                self.assertEqual(job.result["attachment_count"], 2)
+                self.assertEqual(len(seen_paths_during_call), 2)
+                # Job temp dir must be cleaned up automatically after job completes!
+                for p in seen_paths_during_call:
+                    self.assertFalse(os.path.exists(p))
+            finally:
+                worker.shutdown()
+
+    def test_playwright_attach_files_direct_input_and_strict_assistant_media(self):
+        backend = PlaywrightBackend({"datr": "d", "ecto_1_sess": "e"})
+        fake_input = mock.Mock()
+        fake_input.evaluate.return_value = False  # not inside logged-out composer
+
+        fake_page = mock.Mock()
+        fake_page.query_selector_all.side_effect = lambda sel: [fake_input] if 'input[type="file"]' in sel else []
+        backend._page = fake_page
+        backend._composer_upload_state = mock.Mock(side_effect=[
+            {"uploading": False, "previewCount": 0, "sendEnabled": False, "errorText": ""},
+            {"uploading": True, "previewCount": 1, "sendEnabled": False, "errorText": ""},
+            {"uploading": False, "previewCount": 1, "sendEnabled": True, "errorText": ""},
+            {"uploading": False, "previewCount": 1, "sendEnabled": True, "errorText": ""},
+            {"uploading": False, "previewCount": 1, "sendEnabled": True, "errorText": ""},
+        ])
+
+        fake_clock = [1000.0]
+
+        def advance_sleep(sec):
+            fake_clock[0] += float(sec)
+
+        with mock.patch("metaai_api.playwright_backend.time.time", side_effect=lambda: fake_clock[0]), \
+             mock.patch("metaai_api.playwright_backend.time.sleep", side_effect=advance_sleep):
+            backend._attach_files(["/tmp/demo.mp4"], timeout=15)
+
+        fake_input.set_input_files.assert_called_once_with(["/tmp/demo.mp4"])
+
+        # Strict assistant media check: user-uploaded photo URL appearing in mediaUrls must NOT trigger early return!
+        backend._check_auth = mock.Mock()
+        user_uploaded_url = "https://scontent.xx.fbcdn.net/v/user_upload_123.jpg"
+        snapshots = iter([
+            {"mediaUrls": [user_uploaded_url], "lastMediaUrls": [], "assistantCount": 0, "lastText": "", "isGenerating": True, "isComplete": False, "hasPendingImage": False},
+            {"mediaUrls": [user_uploaded_url], "lastMediaUrls": [], "assistantCount": 1, "lastText": "That is a nice photo!", "isGenerating": False, "isComplete": True, "hasPendingImage": False},
+            {"mediaUrls": [user_uploaded_url], "lastMediaUrls": [], "assistantCount": 1, "lastText": "That is a nice photo!", "isGenerating": False, "isComplete": True, "hasPendingImage": False},
+        ])
+        backend._snapshot_dom = lambda: next(snapshots)
+        with mock.patch("metaai_api.playwright_backend.time.sleep", return_value=None):
+            urls, text = backend._wait_for_response(
+                timeout=30,
+                prev_count=0,
+                prev_text="",
+                strict_assistant_media=True,
+            )
+        self.assertEqual(urls, [], "User uploaded photo must not be returned as assistant-generated image")
+        self.assertEqual(text, "That is a nice photo!")
 
 
 if __name__ == "__main__":

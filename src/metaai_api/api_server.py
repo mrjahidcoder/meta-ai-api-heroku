@@ -5,37 +5,41 @@ Endpoints:
     GET    /health                        — Unauthenticated health check (Heroku & WhatsApp Agent compatible)
     GET    /healthz                       — Legacy health check
     GET    /api/models                    — Available Meta AI modes ("instant", "thinking")
-    POST   /api/chat/start                — Start async chat job (no 30s Heroku H12 timeout)
+    POST   /api/chat/start                — Start async chat job (supports inline base64 attachments / attachment_ids)
+    POST   /api/chat/start-media          — Start async chat job with multipart media upload (image, video, audio, doc)
     POST   /api/image/start               — Start async image generation job
     GET    /api/chat/jobs                 — List recent jobs
     GET    /api/chat/jobs/{job_id}        — Poll job status (?exclude_base64=true)
     GET    /api/chat/jobs/{job_id}/image/{index} — Fetch cached generated image bytes
     POST   /api/chat/cancel               — Cancel running / queued jobs
+    POST   /upload                        — Upload & stage media file (image, video, audio, doc) for chat jobs
     GET    /cookies/status                — Masked cookie & persistence status
     POST   /cookies                       — Update cookies at runtime (persisted to Postgres/file)
     DELETE /cookies                       — Clear runtime-saved cookies (reverts to env)
 
 Legacy / direct endpoints (all serialized on single browser worker, non-blocking):
-    POST   /chat                          — Send a chat message (supports conversation_id & thinking_mode)
+    POST   /chat                          — Send a chat message (supports conversation_id, thinking_mode & attachments)
     POST   /image                         — Generate image from text
     POST   /generate-image                — Alias for /image
     GET    /conversations                 — List conversations
     POST   /media                         — Fetch media URLs by card ID
     POST   /reset                         — Reset browser session
-    POST   /video, /video/async, /video/extend, /upload — 501 (not available on Meta AI)
+    POST   /video, /video/async, /video/extend — 501 (not available on Meta AI)
     GET    /video/jobs/{job_id}           — 404
     GET    /docs                          — Swagger UI
 """
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hmac
 import os
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Dict, List, Mapping, Optional, Union
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -48,6 +52,7 @@ from .exceptions import (
     GenerationError,
     TimeoutError as MetaAITimeoutError,
 )
+from .media_utils import MAX_ATTACHMENTS_PER_REQUEST, MAX_UPLOAD_BYTES
 from .storage import CookieStore
 from .utils import logger, normalize_mode
 from .worker import BrowserWorker
@@ -57,8 +62,14 @@ from .worker import BrowserWorker
 # Pydantic Request / Response Models
 # ================================================================
 
+class AttachmentInput(BaseModel):
+    filename: str = Field("attachment", max_length=240)
+    mime_type: Optional[str] = Field(None, max_length=160)
+    data_base64: str = Field(..., min_length=1)
+
+
 class ChatRequest(BaseModel):
-    message: str = Field(..., min_length=1, max_length=32000)
+    message: str = Field("")
     stream: bool = False
     new_conversation: bool = False
     conversation_id: Optional[str] = None
@@ -67,12 +78,14 @@ class ChatRequest(BaseModel):
     model: Optional[str] = None
     timeout: Optional[int] = Field(None, ge=30, le=600)
     media_ids: Optional[list] = None
+    attachment_ids: Optional[List[str]] = None
+    attachments: Optional[List[AttachmentInput]] = None
     attachment_metadata: Optional[dict] = None
 
 
 class AsyncChatStartRequest(BaseModel):
-    prompt: Optional[str] = Field(None, max_length=32000)
-    message: Optional[str] = Field(None, max_length=32000)
+    prompt: Optional[str] = Field(None)
+    message: Optional[str] = Field(None)
     new_chat: Optional[bool] = None
     new_conversation: Optional[bool] = None
     chat_url: Optional[str] = None
@@ -82,6 +95,8 @@ class AsyncChatStartRequest(BaseModel):
     include_images: bool = True
     image_format: Optional[str] = "webp"
     timeout: Optional[int] = Field(None, ge=30, le=600)
+    attachment_ids: Optional[List[str]] = None
+    attachments: Optional[List[AttachmentInput]] = None
 
 
 class ImageRequest(BaseModel):
@@ -150,6 +165,8 @@ class HealthResponse(BaseModel):
     cookies_configured: bool
     cookies_source: str
     default_mode: str
+    media_upload_supported: bool = True
+    ffmpeg_available: bool = False
     active_job_id: Optional[str] = None
     browser_backend: Optional[str] = None
     last_error: Optional[str] = None
@@ -208,6 +225,7 @@ ADMIN_HTML = """<!doctype html>
       <div class="stat"><div class="k">Browser</div><div class="v" id="st-browser">-</div></div>
       <div class="stat"><div class="k">Worker</div><div class="v" id="st-worker">-</div></div>
       <div class="stat"><div class="k">Storage</div><div class="v" id="st-storage">-</div></div>
+      <div class="stat"><div class="k">Media Upload</div><div class="v" id="st-media">-</div></div>
     </div>
     <div class="row">
       <button type="button" class="sec" id="refresh-btn">Refresh Status</button>
@@ -252,9 +270,11 @@ ADMIN_HTML = """<!doctype html>
   </div>
 
   <div class="card">
-    <h2>Quick Async Chat Test (<code>POST /api/chat/start</code>)</h2>
-    <label for="test-prompt">Prompt</label>
+    <h2>Quick Async Chat &amp; Media Upload Test (<code>POST /api/chat/start</code> &amp; <code>/start-media</code>)</h2>
+    <label for="test-prompt">Prompt (optional if attaching media)</label>
     <input type="text" id="test-prompt" value="Say hello in one short sentence.">
+    <label for="test-files">Attach Media (Optional — Image, Video, Audio, or Document; max 25 MB each)</label>
+    <input type="file" id="test-files" multiple accept="image/*,video/*,audio/*,.pdf,.docx,.doc,.xlsx,.xls,.txt,.md,.csv,.json">
     <label for="test-mode">Mode</label>
     <select id="test-mode">
       <option value="instant">instant</option>
@@ -299,6 +319,8 @@ ADMIN_HTML = """<!doctype html>
       $('st-browser').textContent = d.browser_ready ? ('Ready (' + (d.browser_backend || 'playwright') + ')') : 'Idle (lazy)';
       $('st-worker').textContent = d.worker_busy ? ('Busy (queue: ' + d.queued_jobs + ')') : 'Idle';
       $('st-storage').textContent = d.session_backend || 'file';
+      $('st-media').textContent = d.ffmpeg_available ? 'Image / Video / Audio' : 'Image / MP4 (no ffmpeg)';
+      $('st-media').className = 'v ' + (d.ffmpeg_available ? 'ok' : 'warn');
     } catch (e) {
       $('st-ok').textContent = 'Offline';
       $('st-ok').className = 'v err';
@@ -397,24 +419,43 @@ ADMIN_HTML = """<!doctype html>
     const imgBox = $('test-images');
     imgBox.innerHTML = '';
     imgBox.classList.add('hidden');
-    show('test-msg', 'Submitting async job...');
+    const filesEl = $('test-files');
+    const selectedFiles = filesEl && filesEl.files ? Array.from(filesEl.files) : [];
+    show('test-msg', selectedFiles.length ? ('Uploading ' + selectedFiles.length + ' media file(s) & starting job...') : 'Submitting async job...');
     try {
-      const startRes = await fetch('/api/chat/start', {
-        method: 'POST',
-        headers: headers(true),
-        body: JSON.stringify({
-          prompt: $('test-prompt').value.trim() || 'Hi',
-          new_chat: true,
-          model: $('test-mode').value,
-          include_images: true,
-          image_format: 'jpeg'
-        })
-      });
+      let startRes;
+      if (selectedFiles.length) {
+        const fd = new FormData();
+        fd.append('prompt', $('test-prompt').value.trim());
+        fd.append('new_chat', 'true');
+        fd.append('model', $('test-mode').value);
+        fd.append('include_images', 'true');
+        fd.append('image_format', 'jpeg');
+        for (const f of selectedFiles) fd.append('files', f, f.name);
+        startRes = await fetch('/api/chat/start-media', {
+          method: 'POST',
+          headers: headers(false),
+          body: fd,
+        });
+      } else {
+        startRes = await fetch('/api/chat/start', {
+          method: 'POST',
+          headers: headers(true),
+          body: JSON.stringify({
+            prompt: $('test-prompt').value.trim() || 'Hi',
+            new_chat: true,
+            model: $('test-mode').value,
+            include_images: true,
+            image_format: 'jpeg'
+          })
+        });
+      }
       const startData = await startRes.json().catch(() => ({}));
       if (!startRes.ok || !startData.job_id) {
         show('test-msg', 'Failed (HTTP ' + startRes.status + '): ' + JSON.stringify(startData, null, 2));
         return;
       }
+      if (filesEl) filesEl.value = '';
       const jobId = startData.job_id;
       show('test-msg', 'Job queued: ' + jobId + '\\nPolling...');
       for (let i = 0; i < 120; i++) {
@@ -456,6 +497,62 @@ ADMIN_HTML = """<!doctype html>
 </body>
 </html>
 """
+
+
+def _decode_inline_attachments(items: Optional[List[AttachmentInput]]) -> List[Dict[str, Any]]:
+    if not items:
+        return []
+    if len(items) > MAX_ATTACHMENTS_PER_REQUEST:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Too many attachments (max {MAX_ATTACHMENTS_PER_REQUEST} per request).",
+        )
+    out: List[Dict[str, Any]] = []
+    for item in items:
+        raw_b64 = (item.data_base64 or "").strip()
+        if "," in raw_b64[:80] and raw_b64.lower().startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1].strip()
+        try:
+            raw_bytes = base64.b64decode(raw_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid base64 in attachment '{item.filename}': {exc}")
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail=f"Attachment '{item.filename}' is empty.")
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Attachment '{item.filename}' exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
+            )
+        out.append({
+            "filename": item.filename or "attachment",
+            "mime_type": item.mime_type or "",
+            "data_bytes": raw_bytes,
+        })
+    return out
+
+
+async def _read_upload_file_bounded(upload: UploadFile) -> Dict[str, Any]:
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(512 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File '{upload.filename or 'upload'}' exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
+            )
+        chunks.append(chunk)
+    raw_bytes = b"".join(chunks)
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail=f"File '{upload.filename or 'upload'}' is empty.")
+    return {
+        "filename": upload.filename or "attachment",
+        "mime_type": upload.content_type or "",
+        "data_bytes": raw_bytes,
+    }
 
 
 def _error_code_from_exception(exc: Exception) -> int:
@@ -576,6 +673,8 @@ def create_app(
             "models": ["instant", "thinking"],
             "examples": ["instant", "thinking"],
             "default": browser_worker.default_mode,
+            "supports_media_upload": True,
+            "supported_media": ["image", "video", "audio", "document"],
         }
 
     # ================================================================
@@ -586,8 +685,15 @@ def create_app(
     async def start_chat_job(req: AsyncChatStartRequest, _=Depends(verify_api_key)):
         prompt = (req.prompt if req.prompt is not None else req.message) or ""
         prompt = prompt.strip()
-        if not prompt:
-            raise HTTPException(status_code=400, detail="prompt (or message) cannot be empty.")
+        inline_atts = _decode_inline_attachments(req.attachments)
+        att_ids = [str(a).strip() for a in (req.attachment_ids or []) if str(a).strip()]
+        if len(inline_atts) + len(att_ids) > MAX_ATTACHMENTS_PER_REQUEST:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Too many attachments (max {MAX_ATTACHMENTS_PER_REQUEST} per request).",
+            )
+        if not prompt and not inline_atts and not att_ids:
+            raise HTTPException(status_code=400, detail="prompt (or message) or at least one media attachment is required.")
 
         if not store.is_configured():
             raise HTTPException(
@@ -609,12 +715,81 @@ def create_app(
                 "include_images": req.include_images,
                 "image_format": req.image_format or "webp",
                 "timeout": req.timeout,
+                "attachments": inline_atts,
+                "attachment_ids": att_ids,
             },
         )
         return {
             "ok": True,
             "job_id": job.job_id,
             "status": job.status,
+            "attachment_count": len(inline_atts) + len(att_ids),
+        }
+
+    @app.post("/api/chat/start-media")
+    async def start_chat_media_job(
+        files: List[UploadFile] = File(...),
+        prompt: str = Form(""),
+        new_chat: bool = Form(False),
+        chat_url: Optional[str] = Form(None),
+        conversation_id: Optional[str] = Form(None),
+        model: Optional[str] = Form(None),
+        thinking_mode: Optional[str] = Form(None),
+        include_images: bool = Form(True),
+        image_format: Optional[str] = Form("webp"),
+        timeout: Optional[str] = Form(None),
+        _=Depends(verify_api_key),
+    ):
+        if not files:
+            raise HTTPException(status_code=400, detail="At least one media file is required.")
+        if len(files) > MAX_ATTACHMENTS_PER_REQUEST:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Too many files (max {MAX_ATTACHMENTS_PER_REQUEST} per request).",
+            )
+        if not store.is_configured():
+            raise HTTPException(
+                status_code=401,
+                detail="Meta AI cookies are not configured. Set META_AI_DATR & META_AI_ECTO_1_SESS or POST /cookies.",
+            )
+        uploaded: List[Dict[str, Any]] = []
+        for f in files:
+            uploaded.append(await _read_upload_file_bounded(f))
+
+        parsed_thinking: Optional[bool] = None
+        if isinstance(thinking_mode, str) and thinking_mode.strip():
+            tm_low = thinking_mode.strip().lower()
+            if tm_low in ("1", "true", "yes"):
+                parsed_thinking = True
+            elif tm_low in ("0", "false", "no"):
+                parsed_thinking = False
+
+        safe_timeout: Optional[int] = None
+        if isinstance(timeout, str) and timeout.strip():
+            try:
+                safe_timeout = max(30, min(600, int(timeout.strip())))
+            except ValueError:
+                raise HTTPException(status_code=400, detail="timeout must be an integer between 30 and 600.")
+
+        job = browser_worker.submit_job(
+            "chat",
+            {
+                "prompt": (prompt or "").strip(),
+                "new_chat": bool(new_chat),
+                "chat_url": (chat_url or conversation_id or "").strip() or None,
+                "model": (model or "").strip() or None,
+                "thinking_mode": parsed_thinking,
+                "include_images": bool(include_images),
+                "image_format": (image_format or "webp").strip() or "webp",
+                "timeout": safe_timeout,
+                "attachments": uploaded,
+            },
+        )
+        return {
+            "ok": True,
+            "job_id": job.job_id,
+            "status": job.status,
+            "attachment_count": len(uploaded),
         }
 
     @app.post("/api/image/start")
@@ -777,6 +952,10 @@ def create_app(
     @app.post("/chat")
     async def chat(req: ChatRequest, _=Depends(verify_api_key)):
         start = time.time()
+        inline_atts = _decode_inline_attachments(req.attachments)
+        att_ids = [str(a).strip() for a in (req.attachment_ids or req.media_ids or []) if str(a).strip()]
+        if not req.message.strip() and not inline_atts and not att_ids:
+            raise HTTPException(status_code=400, detail="message or at least one attachment is required.")
         if not store.is_configured():
             raise HTTPException(
                 status_code=401,
@@ -793,6 +972,8 @@ def create_app(
                 "thinking_mode": req.thinking_mode,
                 "include_images": False,
                 "timeout": timeout_sec,
+                "attachments": inline_atts,
+                "attachment_ids": att_ids,
             },
         )
         try:
@@ -873,11 +1054,25 @@ def create_app(
         raise HTTPException(status_code=501, detail="Video extend is not available on Meta AI.")
 
     @app.post("/upload")
-    async def upload_image(_=Depends(verify_api_key)):
-        raise HTTPException(
-            status_code=501,
-            detail="Image upload is not yet supported via the browser method.",
-        )
+    async def upload_media(
+        file: UploadFile = File(...),
+        _=Depends(verify_api_key),
+    ):
+        staged = await _read_upload_file_bounded(file)
+        try:
+            meta = await asyncio.to_thread(
+                browser_worker.upload_store.save,
+                staged["data_bytes"],
+                staged["filename"],
+                staged["mime_type"],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "ok": True,
+            "success": True,
+            **meta,
+        }
 
     @app.get("/conversations")
     async def list_conversations(_=Depends(verify_api_key)):

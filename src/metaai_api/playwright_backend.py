@@ -67,6 +67,21 @@ SEND_BUTTON_SELECTORS = (
     '[role="button"][aria-label*="Send" i]',
 )
 
+ATTACHMENT_INPUT_SELECTORS = (
+    'div:has(> div > button[data-testid="composer-add-attachment-button"]) > input[type="file"]',
+    'div:has(button[data-testid="composer-add-attachment-button"]) input[type="file"]',
+    'div:has(button[aria-label="Add attachment"]) input[type="file"]',
+    'input[type="file"][accept*="video/mp4"]',
+    'input[type="file"][accept*="image/jpeg"]',
+    'input[type="file"]',
+)
+
+ATTACHMENT_BUTTON_SELECTORS = (
+    'button[data-testid="composer-add-attachment-button"]',
+    'button[aria-label="Add attachment"]',
+    'button[aria-label*="attachment" i]',
+)
+
 NEW_CHAT_SELECTORS = (
     'a[data-testid="new-chat-button"]',
     'button[data-testid="new-chat-button"]',
@@ -81,7 +96,7 @@ SNAPSHOT_JS = r"""
         const seen = new Set();
         if (!root) return out;
         for (const el of root.querySelectorAll('img[src], video[src], source[src], a[href]')) {
-            if (el.closest('nav, [data-slot="sidebar"]')) continue;
+            if (el.closest('nav, [data-slot="sidebar"], [data-message-role="user"], [data-testid="user-message"], [data-slot="composer-input"], form')) continue;
             const src = el.getAttribute('src') || el.getAttribute('href') || '';
             if (!src || !(src.includes('fbcdn') || src.includes('scontent') || src.includes('metaaiusercontent'))) continue;
             if (requireLarge && el.tagName === 'IMG') {
@@ -676,7 +691,151 @@ class PlaywrightBackend:
         except Exception as exc:
             logger.debug("Mode switch to %s skipped: %s", mode_name, exc)
 
-    def _fill_and_submit(self, prompt: str) -> None:
+    def _find_attachment_input(self):
+        if not self._page:
+            return None, None
+        for selector in ATTACHMENT_INPUT_SELECTORS:
+            try:
+                candidates = self._page.query_selector_all(selector)
+                for el in candidates:
+                    if not el:
+                        continue
+                    in_logged_out = el.evaluate(
+                        "e => Boolean(e.closest('[data-slot=\"logged-out-composer-input\"], [data-slot=\"logged-out-composer-controls\"]'))"
+                    )
+                    if in_logged_out:
+                        continue
+                    return el, selector
+            except Exception:
+                continue
+        return None, None
+
+    def _composer_upload_state(self) -> Dict[str, Any]:
+        """Inspect Meta AI composer area for active upload spinners, previews, or error notices."""
+        if not self._page:
+            return {"uploading": False, "previewCount": 0, "sendEnabled": False, "errorText": ""}
+        try:
+            data = self._page.evaluate(
+                """
+                () => {
+                    const composer =
+                        document.querySelector('[data-testid="composer-add-attachment-button"]')?.closest('form') ||
+                        document.querySelector('[data-testid="composer-input"]')?.closest('form') ||
+                        document.querySelector('[data-testid="composer-add-attachment-button"]')?.parentElement?.parentElement?.parentElement?.parentElement ||
+                        document.body;
+                    const busySpinners = Array.from(composer.querySelectorAll(
+                        '[role="progressbar"], [aria-busy="true"], [data-testid*="upload" i][data-testid*="loading" i], [data-testid*="spinner" i], [class*="animate-spin"]'
+                    )).filter(el => el && el.offsetParent !== null && !el.closest('[role="feed"]'));
+                    const previews = Array.from(composer.querySelectorAll(
+                        'img[src^="blob:"], img[src^="data:"], video[src^="blob:"], button[aria-label*="Remove" i], button[aria-label*="Delete" i], [data-testid*="attachment" i]:not([data-testid="composer-add-attachment-button"])'
+                    )).filter(el => el && el.offsetParent !== null && !el.closest('[role="feed"]'));
+                    const sendBtn = document.querySelector('button[data-testid="composer-send-button"], button[aria-label="Send"]');
+                    const sendEnabled = Boolean(sendBtn && sendBtn.offsetParent !== null && !sendBtn.disabled);
+                    const alertEl = Array.from(document.querySelectorAll('[role="alert"]'))
+                        .find(el => el && el.offsetParent !== null && /upload|file|format|size|attach|unsupported|failed/i.test(el.innerText || ''));
+                    return {
+                        uploading: busySpinners.length > 0,
+                        previewCount: previews.length,
+                        sendEnabled,
+                        errorText: alertEl ? (alertEl.innerText || '').trim().slice(0, 300) : '',
+                    };
+                }
+                """
+            )
+            if isinstance(data, dict):
+                return data
+        except Exception as exc:
+            logger.debug("Composer upload state check skipped: %s", exc)
+        return {"uploading": False, "previewCount": 0, "sendEnabled": False, "errorText": ""}
+
+    def _attach_files(
+        self,
+        file_paths: List[str],
+        cancel_event: Optional[threading.Event] = None,
+        timeout: int = 60,
+        on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None,
+    ) -> None:
+        """Attach one or more local files to Meta AI's composer via its <input type='file'>."""
+        if not file_paths:
+            return
+        if not self._page:
+            raise ConnectionError("Browser page is not initialized.")
+
+        if on_progress:
+            on_progress(f"uploading_media ({len(file_paths)} file{'s' if len(file_paths) != 1 else ''})", None)
+
+        pre_state = self._composer_upload_state()
+        pre_previews = int(pre_state.get("previewCount") or 0)
+
+        input_el, matched_sel = self._find_attachment_input()
+        attached = False
+        if input_el is not None:
+            try:
+                input_el.set_input_files(file_paths)
+                attached = True
+                logger.info("Attached %d file(s) via %s", len(file_paths), matched_sel)
+            except Exception as exc:
+                logger.debug("Direct set_input_files via %s failed: %s", matched_sel, exc)
+
+        if not attached:
+            # Fallback: click the Add attachment button and intercept the file chooser
+            for btn_sel in ATTACHMENT_BUTTON_SELECTORS:
+                try:
+                    btn = self._page.query_selector(btn_sel)
+                    if not btn or not btn.is_visible():
+                        continue
+                    with self._page.expect_file_chooser(timeout=5000) as fc_info:
+                        btn.click(timeout=3000)
+                    fc_info.value.set_files(file_paths)
+                    attached = True
+                    logger.info("Attached %d file(s) via file chooser (%s)", len(file_paths), btn_sel)
+                    break
+                except Exception as exc:
+                    logger.debug("File chooser fallback via %s failed: %s", btn_sel, exc)
+
+        if not attached:
+            self._check_auth()
+            raise ConnectionError(
+                "Could not locate Meta AI attachment file input (`composer-add-attachment-button` / `input[type=file]`). "
+                "Check /api/debug/page or /api/debug/screenshot."
+            )
+
+        # Wait for Meta AI to finish ingesting/uploading the attached media
+        deadline = time.time() + max(10, min(120, int(timeout or 60)))
+        saw_activity = False
+        settled_polls = 0
+        min_wait_until = time.time() + 1.0
+        while time.time() < deadline:
+            if cancel_event and cancel_event.is_set():
+                raise CancelledError("Request cancelled while uploading media attachment.")
+            time.sleep(0.4)
+            st = self._composer_upload_state()
+            err_txt = str(st.get("errorText") or "").strip()
+            if err_txt:
+                raise ConnectionError(f"Meta AI rejected media attachment: {err_txt}")
+            uploading = bool(st.get("uploading"))
+            previews = int(st.get("previewCount") or 0)
+            send_enabled = bool(st.get("sendEnabled"))
+            if uploading or previews > pre_previews or send_enabled:
+                saw_activity = True
+            if not uploading and time.time() >= min_wait_until:
+                if saw_activity and (previews > pre_previews or send_enabled):
+                    settled_polls += 1
+                    if settled_polls >= 2:
+                        break
+                elif not saw_activity and time.time() >= min_wait_until + 2.5:
+                    # Attachment preview selectors may vary; proceed to submit where Send wait guards completion
+                    break
+            else:
+                settled_polls = 0
+
+    def _fill_and_submit(
+        self,
+        prompt: str,
+        *,
+        has_attachments: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
         """Insert a single- or multi-line prompt into Meta AI's Lexical composer and click Send.
 
         Meta AI renders a sibling placeholder overlay over the empty Lexical editor div
@@ -687,46 +846,49 @@ class PlaywrightBackend:
             raise ConnectionError("Browser page is not initialized.")
 
         clean_prompt = str(prompt or "").replace("\r\n", "\n").replace("\r", "\n")
-        el, selector = self._find_visible_composer()
         filled = False
 
-        if el is not None:
-            try:
-                el.scroll_into_view_if_needed(timeout=4000)
-                el.click(force=True, timeout=4000)
-                time.sleep(0.15)
-                tag = (el.evaluate("e => (e.tagName || '').toLowerCase()") or "").lower()
-                if tag in ("textarea", "input"):
-                    el.fill(clean_prompt, timeout=5000)
-                elif "\n" not in clean_prompt:
-                    # Single-line Lexical input: el.fill() updates Lexical cleanly & enables Send button
-                    el.fill(clean_prompt, timeout=5000)
-                else:
-                    # Multi-line Lexical input: insert_text per line + Shift+Enter avoids premature submit
-                    self._page.keyboard.press("Control+A")
-                    self._page.keyboard.press("Backspace")
-                    lines = clean_prompt.split("\n")
-                    for idx, line in enumerate(lines):
-                        if line:
-                            self._page.keyboard.insert_text(line)
-                        if idx < len(lines) - 1:
-                            self._page.keyboard.press("Shift+Enter")
-                filled = True
-                logger.info("Filled prompt using selector: %s", selector)
-            except Exception as exc:
-                logger.debug("Composer fill via %s failed: %s", selector, exc)
+        if clean_prompt.strip():
+            el, selector = self._find_visible_composer()
+            if el is not None:
+                try:
+                    el.scroll_into_view_if_needed(timeout=4000)
+                    el.click(force=True, timeout=4000)
+                    time.sleep(0.15)
+                    tag = (el.evaluate("e => (e.tagName || '').toLowerCase()") or "").lower()
+                    if tag in ("textarea", "input"):
+                        el.fill(clean_prompt, timeout=5000)
+                    elif "\n" not in clean_prompt:
+                        # Single-line Lexical input: el.fill() updates Lexical cleanly & enables Send button
+                        el.fill(clean_prompt, timeout=5000)
+                    else:
+                        # Multi-line Lexical input: insert_text per line + Shift+Enter avoids premature submit
+                        self._page.keyboard.press("Control+A")
+                        self._page.keyboard.press("Backspace")
+                        lines = clean_prompt.split("\n")
+                        for idx, line in enumerate(lines):
+                            if line:
+                                self._page.keyboard.insert_text(line)
+                            if idx < len(lines) - 1:
+                                self._page.keyboard.press("Shift+Enter")
+                    filled = True
+                    logger.info("Filled prompt using selector: %s", selector)
+                except Exception as exc:
+                    logger.debug("Composer fill via %s failed: %s", selector, exc)
 
-        if not filled:
-            self._check_auth()
-            raise ConnectionError(
-                f"Could not locate or fill Meta AI Lexical composer on {self._page.url}. "
-                "Check /api/debug/page or /api/debug/screenshot."
-            )
+            if not filled:
+                self._check_auth()
+                raise ConnectionError(
+                    f"Could not locate or fill Meta AI Lexical composer on {self._page.url}. "
+                    "Check /api/debug/page or /api/debug/screenshot."
+                )
 
-        # Wait briefly (up to 2s) for Send button to become enabled after Lexical updates state
+        # Wait for Send button to become enabled (longer when large video/audio attachments finish uploading)
         send_btn = None
-        wait_deadline = time.time() + 2.0
+        wait_deadline = time.time() + (25.0 if has_attachments else 2.0)
         while time.time() < wait_deadline:
+            if cancel_event and cancel_event.is_set():
+                raise CancelledError("Request cancelled while waiting for Send button.")
             for btn_sel in SEND_BUTTON_SELECTORS:
                 try:
                     btn = self._page.query_selector(btn_sel)
@@ -737,7 +899,7 @@ class PlaywrightBackend:
                     continue
             if send_btn is not None:
                 break
-            time.sleep(0.15)
+            time.sleep(0.2 if has_attachments else 0.15)
 
         if send_btn is not None:
             send_btn.click(timeout=3000)
@@ -751,10 +913,11 @@ class PlaywrightBackend:
         thinking_mode: bool = False,
         new_conversation: bool = False,
         conversation_id: Optional[str] = None,
+        attachments: Optional[List[str]] = None,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None,
     ) -> Dict[str, Any]:
-        """Send a prompt and return NEW media URLs + NEW text response + conversation_id."""
+        """Send a prompt (with optional local file attachments) and return NEW media URLs + NEW text + conversation_id."""
         if cancel_event and cancel_event.is_set():
             raise CancelledError("Request cancelled before starting.")
 
@@ -778,6 +941,15 @@ class PlaywrightBackend:
         if cancel_event and cancel_event.is_set():
             raise CancelledError("Request cancelled before sending prompt.")
 
+        clean_attachments = [str(p) for p in (attachments or []) if p]
+        if clean_attachments:
+            self._attach_files(
+                clean_attachments,
+                cancel_event=cancel_event,
+                timeout=min(90, max(30, int(timeout or 60))),
+                on_progress=on_progress,
+            )
+
         baseline = self._snapshot_dom()
         existing_urls: Set[str] = set(baseline.get("mediaUrls") or [])
         prev_count = int(baseline.get("assistantCount") or 0)
@@ -786,7 +958,7 @@ class PlaywrightBackend:
 
         if on_progress:
             on_progress("submitting_prompt", None)
-        self._fill_and_submit(prompt)
+        self._fill_and_submit(prompt, has_attachments=bool(clean_attachments), cancel_event=cancel_event)
 
         if on_progress:
             on_progress("waiting_for_response", self.capture_debug_state(take_screenshot=False))
@@ -798,6 +970,7 @@ class PlaywrightBackend:
             prev_text=prev_text,
             prev_main=prev_main,
             prompt=prompt,
+            strict_assistant_media=bool(clean_attachments),
             cancel_event=cancel_event,
             on_progress=on_progress,
         )
@@ -822,6 +995,7 @@ class PlaywrightBackend:
         prev_text: str = "",
         prev_main: str = "",
         prompt: str = "",
+        strict_assistant_media: bool = False,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None,
     ) -> Tuple[List[str], str]:
@@ -869,8 +1043,8 @@ class PlaywrightBackend:
             new_bubble_urls = [
                 src for src in (snap.get("lastMediaUrls") or [])
                 if isinstance(src, str) and src not in existing and is_media_url(src)
-            ]
-            new_page_urls = [
+            ] if (not strict_assistant_media or curr_count > prev_count) else []
+            new_page_urls = [] if strict_assistant_media else [
                 src for src in (snap.get("mediaUrls") or [])
                 if isinstance(src, str) and src not in existing and is_media_url(src)
             ]
@@ -889,8 +1063,8 @@ class PlaywrightBackend:
                     b2 = [
                         src for src in (snap2.get("lastMediaUrls") or [])
                         if isinstance(src, str) and src not in existing and is_media_url(src)
-                    ]
-                    p2 = [
+                    ] if (not strict_assistant_media or int(snap2.get("assistantCount") or 0) > prev_count) else []
+                    p2 = [] if strict_assistant_media else [
                         src for src in (snap2.get("mediaUrls") or [])
                         if isinstance(src, str) and src not in existing and is_media_url(src)
                     ]
@@ -921,7 +1095,11 @@ class PlaywrightBackend:
                     time.sleep(0.6)
                     recheck = self._snapshot_dom()
                     late_urls = [
-                        src for src in ((recheck.get("lastMediaUrls") or []) or (recheck.get("mediaUrls") or []))
+                        src for src in (
+                            (recheck.get("lastMediaUrls") or [])
+                            if strict_assistant_media
+                            else ((recheck.get("lastMediaUrls") or []) or (recheck.get("mediaUrls") or []))
+                        )
                         if isinstance(src, str) and src not in existing and is_media_url(src)
                     ]
                     if late_urls:

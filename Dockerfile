@@ -23,10 +23,10 @@ COPY requirements.txt pyproject.toml ./
 RUN pip install --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# Install libatomic1 first (required by Playwright's bundled Node driver),
+# Install libatomic1 (Playwright Node driver) + ffmpeg (audio/video -> MP4 upload conversion),
 # then install Chromium + Linux shared libraries into a world-readable path.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends libatomic1 ca-certificates && \
+    apt-get install -y --no-install-recommends libatomic1 ca-certificates ffmpeg && \
     playwright install --with-deps chromium && \
     chmod -R a+rX /ms-playwright && \
     rm -rf /var/lib/apt/lists/*

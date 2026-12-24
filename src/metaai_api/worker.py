@@ -13,6 +13,8 @@ from __future__ import annotations
 from io import BytesIO
 import base64
 import queue
+import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -32,6 +34,13 @@ from .exceptions import (
     TimeoutError as MetaAITimeoutError,
 )
 from .main import MetaAI
+from .media_utils import (
+    MAX_ATTACHMENTS_PER_REQUEST,
+    UploadedMediaStore,
+    default_prompt_for_attachments,
+    is_ffmpeg_available,
+    prepare_attachment_file,
+)
 from .storage import CookieStore
 from .utils import (
     DEFAULT_UA,
@@ -164,6 +173,7 @@ class BrowserWorker:
         self._last_screenshot_at: Optional[float] = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self.upload_store = UploadedMediaStore()
 
     def start(self) -> None:
         with self._state_lock:
@@ -184,6 +194,10 @@ class BrowserWorker:
         t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=8.0)
+        try:
+            self.upload_store.clear_all()
+        except Exception:
+            pass
         with self._state_lock:
             self._thread = None
             self._browser_ready = False
@@ -368,6 +382,7 @@ class BrowserWorker:
                 if isinstance(debug_dict, dict):
                     self._last_debug_info = dict(debug_dict)
 
+        att_temp_dir: Optional[str] = None
         try:
             client = self._ensure_client_on_worker(on_progress=_on_progress)
             active_cookies = self.cookie_store.get_active()["cookies"]
@@ -377,6 +392,33 @@ class BrowserWorker:
             conv_id = None if new_chat else extract_conversation_id(chat_url)
             timeout_sec = max(30, min(600, int(payload.get("timeout") or self.default_timeout)))
             include_images = bool(payload.get("include_images", True))
+
+            raw_attachments = list(payload.get("attachments") or [])
+            attachment_ids = list(payload.get("attachment_ids") or [])
+            staged_metas: List[Dict[str, Any]] = []
+            staged_paths: List[str] = []
+            if raw_attachments or attachment_ids:
+                if len(raw_attachments) + len(attachment_ids) > MAX_ATTACHMENTS_PER_REQUEST:
+                    raise ValueError(f"Too many attachments (max {MAX_ATTACHMENTS_PER_REQUEST} per message).")
+                _on_progress("preparing_media")
+                att_temp_dir = tempfile.mkdtemp(prefix="metaai-job-att-")
+                if attachment_ids:
+                    staged_metas.extend(self.upload_store.copy_to_dir(attachment_ids, att_temp_dir))
+                for item in raw_attachments:
+                    data_bytes = item.get("data_bytes")
+                    if not isinstance(data_bytes, (bytes, bytearray)) or not data_bytes:
+                        continue
+                    staged_metas.append(
+                        prepare_attachment_file(
+                            bytes(data_bytes),
+                            filename=str(item.get("filename") or "attachment"),
+                            mime_type=str(item.get("mime_type") or ""),
+                            target_dir=att_temp_dir,
+                        )
+                    )
+                staged_paths = [m["path"] for m in staged_metas]
+                if not prompt and staged_metas:
+                    prompt = default_prompt_for_attachments(staged_metas)
 
             if payload.get("thinking_mode") is not None:
                 thinking_mode = bool(payload["thinking_mode"])
@@ -403,15 +445,17 @@ class BrowserWorker:
                 raw_urls = list(res.get("image_urls") or res.get("images") or [])
                 out_cid = extract_conversation_id(res.get("conversation_id") or res.get("url")) or conv_id
             else:
-                res = client.prompt(
-                    prompt,
-                    new_conversation=new_chat,
-                    conversation_id=conv_id,
-                    timeout=timeout_sec,
-                    thinking_mode=thinking_mode,
-                    cancel_event=job.cancel_event,
-                    on_progress=_on_progress,
-                )
+                prompt_kwargs: Dict[str, Any] = {
+                    "new_conversation": new_chat,
+                    "conversation_id": conv_id,
+                    "timeout": timeout_sec,
+                    "thinking_mode": thinking_mode,
+                    "cancel_event": job.cancel_event,
+                    "on_progress": _on_progress,
+                }
+                if staged_paths:
+                    prompt_kwargs["attachments"] = staged_paths
+                res = client.prompt(prompt, **prompt_kwargs)
                 raw_text = str(res.get("message") or res.get("text") or "").strip()
                 raw_urls = list(res.get("image_urls") or res.get("urls") or [])
                 out_cid = extract_conversation_id(res.get("conversation_id") or res.get("url")) or conv_id
@@ -432,10 +476,31 @@ class BrowserWorker:
                     "model": effective_mode,
                     "image_urls": raw_urls,
                     "image_count": len(blobs) if blobs else len(raw_urls),
+                    "attachment_count": len(staged_metas),
+                    "attachments": [
+                        {
+                            "filename": m.get("filename"),
+                            "mime_type": m.get("mime_type"),
+                            "original_mime_type": m.get("original_mime_type"),
+                            "media_kind": m.get("media_kind"),
+                            "size_bytes": m.get("size_bytes"),
+                            "converted": bool(m.get("converted")),
+                            "conversion_note": m.get("conversion_note"),
+                        }
+                        for m in staged_metas
+                    ],
                     "elapsed_seconds": round(time.time() - (job.started_at or job.created_at), 2),
                 }
                 job.stage = "done"
                 job.status = "done"
+                job.finished_at = time.time()
+        except ValueError as exc:
+            with self._state_lock:
+                self._last_error = str(exc)
+                job.stage = "media_error"
+                job.status = "error"
+                job.error = str(exc)
+                job.error_code = 400
                 job.finished_at = time.time()
         except AuthenticationError as exc:
             self._capture_debug_on_worker(take_screenshot=True)
@@ -494,6 +559,8 @@ class BrowserWorker:
                 job.error_code = 500
                 job.finished_at = time.time()
         finally:
+            if att_temp_dir:
+                shutil.rmtree(att_temp_dir, ignore_errors=True)
             with self._state_lock:
                 self._worker_busy = False
                 self._active_job_id = None
@@ -761,5 +828,7 @@ class BrowserWorker:
                 "cookies_configured": cookie_status["configured"],
                 "cookies_source": cookie_status["source"],
                 "default_mode": self.default_mode,
+                "media_upload_supported": True,
+                "ffmpeg_available": is_ffmpeg_available(),
                 "last_error": self._last_error,
             }

@@ -225,6 +225,7 @@ class MetaAI:
         new_conversation: bool = True,
         conversation_id: Optional[str] = None,
         images: Optional[list] = None,
+        attachments: Optional[List[str]] = None,
         media_ids: Optional[list] = None,
         attachment_metadata: Optional[Dict[str, Any]] = None,
         is_image_generation: bool = False,
@@ -235,7 +236,7 @@ class MetaAI:
         on_progress: Optional[Any] = None,
         **kwargs,
     ) -> Union[Dict, Generator[Dict, None, None]]:
-        """Send a chat prompt to Meta AI with optional conversation resumption."""
+        """Send a chat prompt to Meta AI with optional conversation resumption and file attachments."""
         browser = self._get_browser(on_progress=on_progress)
         clean_cid = None if new_conversation else extract_conversation_id(conversation_id)
 
@@ -246,6 +247,8 @@ class MetaAI:
             "conversation_id": clean_cid,
             "cancel_event": cancel_event,
         }
+        if attachments:
+            send_kwargs["attachments"] = list(attachments)
         if on_progress is not None and hasattr(browser, "capture_debug_state"):
             send_kwargs["on_progress"] = on_progress
 
