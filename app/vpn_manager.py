@@ -554,9 +554,10 @@ _SW_INSPECT_JS = r"""
         if (chrome && chrome.storage && chrome.storage.local) {
             const all = await chrome.storage.local.get(null);
             out.raw_storage_keys = Object.keys(all || {}).slice(0, 60);
+            // Check LOCATION_PROCESSOR_STATE FIRST (authoritative live connection + selected location)
             for (const key of [
-                "CURRENT_PROXY_LOCATION",
                 "LOCATION_PROCESSOR_STATE",
+                "CURRENT_PROXY_LOCATION",
                 "LOCATION_STORAGE_ACTIVE",
                 "LOCATION_STORAGE_CURRENT",
                 "location_storage_current",
@@ -565,9 +566,6 @@ _SW_INSPECT_JS = r"""
                     const parsed = tryParse(all[key]);
                     if (parsed && typeof parsed === "object") {
                         extractLoc(parsed);
-                        for (const sub of Object.values(parsed)) {
-                            if (sub && typeof sub === "object") extractLoc(sub);
-                        }
                     }
                 }
             }
@@ -588,12 +586,13 @@ _SW_INSPECT_JS = r"""
     if (__CHECK_IP__) {
         const endpoints = [
             "https://api.country.is/",
+            "https://get.geojs.io/v1/ip/country.json",
             "https://ipwho.is/",
         ];
         for (const ep of endpoints) {
             try {
                 const ctrl = new AbortController();
-                const timer = setTimeout(() => ctrl.abort(), 7000);
+                const timer = setTimeout(() => ctrl.abort(), 5000);
                 const r = await fetch(ep, { signal: ctrl.signal, cache: "no-store" });
                 clearTimeout(timer);
                 if (!r.ok) continue;
@@ -604,6 +603,8 @@ _SW_INSPECT_JS = r"""
                     out.exit_country_code = cc;
                     if (j.country && String(j.country).length > 2) {
                         out.exit_country_name = String(j.country);
+                    } else if (j.name && String(j.name).length > 2) {
+                        out.exit_country_name = String(j.name);
                     }
                     break;
                 }
@@ -615,7 +616,7 @@ _SW_INSPECT_JS = r"""
 """
 
 _POPUP_INSPECT_JS = r"""
-() => {
+(async () => {
     const isVis = (el) => {
         if (!el) return false;
         const r = el.getBoundingClientRect();
@@ -633,22 +634,77 @@ _POPUP_INSPECT_JS = r"""
         .map(el => (el.innerText || el.textContent || el.getAttribute('title') || '').trim())
         .filter(Boolean)
         .slice(0, 20);
+
+    let proxy_active = false;
+    let proxy_mode = "";
+    let urban_connection = "";
+    let storage_loc_name = "";
+    let storage_loc_code = "";
+    try {
+        if (typeof chrome !== 'undefined' && chrome.proxy && chrome.proxy.settings) {
+            const p = await new Promise((resolve) => chrome.proxy.settings.get({}, resolve));
+            const ctrl = String((p && p.levelOfControl) || "");
+            proxy_mode = String((p && p.value && p.value.mode) || "");
+            proxy_active = (
+                (proxy_mode === "fixed_servers" || proxy_mode === "pac_script") &&
+                (ctrl === "controlled_by_this_extension" || ctrl === "controlled_by_other_extensions")
+            );
+        }
+    } catch (e) {}
+    try {
+        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+            const st = await chrome.storage.local.get(["LOCATION_PROCESSOR_STATE"]);
+            let raw = st && st.LOCATION_PROCESSOR_STATE;
+            if (typeof raw === "string" && raw.trim().startsWith("{")) {
+                raw = JSON.parse(raw);
+            }
+            if (raw && typeof raw === "object") {
+                if (typeof raw.connection === "string") urban_connection = raw.connection.toUpperCase();
+                const loc = raw.location;
+                if (loc && typeof loc === "object") {
+                    const n = loc.name || loc._name || loc.title;
+                    const c = loc.code || loc._code;
+                    if (typeof n === "string") storage_loc_name = n.trim();
+                    else if (n && typeof n.name === "string") storage_loc_name = n.name.trim();
+                    if (typeof c === "string") storage_loc_code = c.trim().toUpperCase();
+                    else if (c && typeof c.code === "string") storage_loc_code = c.code.trim().toUpperCase();
+                }
+            }
+        }
+    } catch (e) {}
+
+    let play_rect = null;
+    if (playBtn && isVis(playBtn)) {
+        const r = playBtn.getBoundingClientRect();
+        play_rect = { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    }
+
+    const is_playing = Boolean(
+        (playBtn && playBtn.classList.contains('play-button--playing')) ||
+        (connCircle && isVis(connCircle))
+    );
     return {
         ready: Boolean(playBtn || locView || consentBtns.length > 0),
         has_play_button: Boolean(playBtn && isVis(playBtn)),
-        is_playing: Boolean((playBtn && playBtn.classList.contains('play-button--playing')) || (connCircle && isVis(connCircle))),
+        play_rect,
+        is_playing,
         is_loading: Boolean(playBtn && playBtn.classList.contains('play-button--loading')),
+        proxy_active,
+        proxy_mode,
+        urban_connection,
+        connected_any: Boolean(is_playing || proxy_active || urban_connection === "CONNECTED"),
         has_location_view: Boolean(locView && isVis(locView)),
         has_search_input: Boolean(searchInput && isVis(searchInput)),
-        location_name: locNameEl ? (locNameEl.innerText || locNameEl.textContent || '').trim() : '',
+        location_name: (locNameEl ? (locNameEl.innerText || locNameEl.textContent || '').trim() : '') || storage_loc_name,
+        storage_loc_code,
         buttons: consentBtns,
         body_preview: ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 260),
     };
-}
+})()
 """
 
 _POPUP_DISMISS_CONSENT_JS = r"""
-() => {
+(() => {
     const isVis = (el) => {
         if (!el) return false;
         const r = el.getBoundingClientRect();
@@ -660,13 +716,13 @@ _POPUP_DISMISS_CONSENT_JS = r"""
     const playBtn = document.querySelector('button.play-button, .play-button');
     if (playBtn && isVis(playBtn)) return { action: "main_ready" };
 
-    // 1. Explicit Urban VPN consent accept button (strictly avoid Decline / Reject)
+    // 1. Explicit Urban VPN consent accept or retry button (strictly avoid Decline / Reject)
     const consentActions = Array.from(document.querySelectorAll('.consent-layout__action, button, [role="button"]')).filter(isVis);
     for (const el of consentActions) {
         const txt = (el.innerText || el.textContent || el.getAttribute('title') || '').trim().toLowerCase();
         if (!txt) continue;
         if (txt.includes('decline') || txt.includes('reject') || txt.includes('disable')) continue;
-        if (/^(accept|agree|agree\s*&\s*continue|continue|i agree|ok|got it|start|next)$/.test(txt)) {
+        if (/^(accept|agree|agree\s*&\s*continue|continue|i agree|retry|ok|got it|start|next)$/.test(txt)) {
             el.click();
             return { action: "clicked", label: txt };
         }
@@ -687,11 +743,11 @@ _POPUP_DISMISS_CONSENT_JS = r"""
         return { action: "clicked_close" };
     }
     return { action: "none" };
-}
+})()
 """
 
 _POPUP_OPEN_SELECTOR_JS = r"""
-() => {
+(() => {
     const isVis = (el) => {
         if (!el) return false;
         const r = el.getBoundingClientRect();
@@ -715,7 +771,7 @@ _POPUP_OPEN_SELECTOR_JS = r"""
         }
     }
     return { opened: false };
-}
+})()
 """
 
 _POPUP_SEARCH_AND_SELECT_JS = r"""
@@ -796,7 +852,7 @@ _POPUP_PICK_OPTION_JS = r"""
 """
 
 _POPUP_CLICK_PLAY_JS = r"""
-() => {
+(() => {
     const isVis = (el) => {
         if (!el) return false;
         const r = el.getBoundingClientRect();
@@ -808,9 +864,10 @@ _POPUP_CLICK_PLAY_JS = r"""
     if (!btn || !isVis(btn)) return { clicked: false, reason: 'play_button_not_found' };
     if (btn.classList.contains('play-button--playing')) return { clicked: false, already_playing: true };
     if (btn.classList.contains('play-button--loading')) return { clicked: false, already_loading: true };
+    const r = btn.getBoundingClientRect();
     btn.click();
-    return { clicked: true };
-}
+    return { clicked: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+})()
 """
 
 
@@ -986,24 +1043,10 @@ class UrbanVPNManager:
 
         sw_data: Optional[Dict[str, Any]] = None
         cdp: Optional[_SyncCDP] = None
+        direct_sw_cdp: Optional[_SyncCDP] = None
         try:
             cdp = _SyncCDP(bws, timeout=8.0)
-            try:
-                targets = (
-                    cdp.call(
-                        "Target.getTargets",
-                        {
-                            "filter": [
-                                {"type": "service_worker", "exclude": False},
-                                {"type": "background_page", "exclude": False},
-                            ]
-                        },
-                        timeout=5.0,
-                    )
-                    or {}
-                ).get("targetInfos") or []
-            except Exception:
-                targets = (cdp.call("Target.getTargets", timeout=5.0) or {}).get("targetInfos") or []
+            targets = (cdp.call("Target.getTargets", timeout=5.0) or {}).get("targetInfos") or []
             sw_target = None
             ext_prefix = f"chrome-extension://{self.extension_id}/"
             for t in targets:
@@ -1031,9 +1074,39 @@ class UrbanVPNManager:
                         cdp.call("Target.detachFromTarget", {"sessionId": sid}, timeout=3.0)
                     except Exception:
                         pass
+            else:
+                # Secondary discovery via HTTP /json/list in case service worker wasn't in browser target list
+                try:
+                    lr = httpx.get(f"{self.cdp_url}/json/list", timeout=3.0)
+                    if lr.status_code == 200:
+                        for item in lr.json():
+                            if (
+                                item.get("type") in ("service_worker", "background_page")
+                                and str(item.get("url") or "").startswith(ext_prefix)
+                                and item.get("webSocketDebuggerUrl")
+                            ):
+                                result["service_worker_awake"] = True
+                                direct_sw_cdp = _SyncCDP(str(item["webSocketDebuggerUrl"]), timeout=6.0)
+                                try:
+                                    direct_sw_cdp.call("Runtime.enable", {}, timeout=4.0)
+                                except Exception:
+                                    pass
+                                js = _SW_INSPECT_JS.replace("__CHECK_IP__", "true" if check_ip else "false")
+                                val = direct_sw_cdp.eval_js(js, timeout=12.0 if check_ip else 6.0, await_promise=True)
+                                if isinstance(val, dict):
+                                    sw_data = val
+                                break
+                except Exception:
+                    pass
         except Exception as exc:
             result["inspect_error"] = str(exc)
+            now_err = time.monotonic()
+            if now_err - getattr(self, "_last_inspect_err_log", 0.0) >= 30.0:
+                self._last_inspect_err_log = now_err
+                print(f"[vpn] inspect_live_state error: {exc}", file=sys.stderr, flush=True)
         finally:
+            if direct_sw_cdp is not None:
+                direct_sw_cdp.close()
             if cdp is not None:
                 cdp.close()
 
@@ -1131,32 +1204,37 @@ class UrbanVPNManager:
             time.sleep(1.0)
         return self._find_extension_meta() is not None
 
-    def _open_popup_tab(self, browser_cdp: _SyncCDP, popup_url: str) -> Tuple[str, str]:
-        created = browser_cdp.call("Target.createTarget", {"url": popup_url}, timeout=8.0)
-        target_id = str(created.get("targetId") or "")
-        if not target_id:
-            raise RuntimeError("CDP Target.createTarget returned empty targetId.")
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline:
-            try:
-                r = httpx.get(f"{self.cdp_url}/json/list", timeout=3.0)
-                if r.status_code == 200:
-                    for item in r.json():
-                        if item.get("id") == target_id and item.get("webSocketDebuggerUrl"):
-                            return target_id, str(item["webSocketDebuggerUrl"])
-            except Exception:
-                pass
-            time.sleep(0.3)
-        raise RuntimeError("Opened Urban VPN popup tab, but CDP websocket target did not appear.")
+    def _close_urban_onboarding_tabs(self, browser_cdp: _SyncCDP) -> None:
+        """Close stray urban-vpn.com/thank-you-ext tabs opened automatically on fresh install."""
+        try:
+            targets = (browser_cdp.call("Target.getTargets", timeout=4.0) or {}).get("targetInfos") or []
+            for t in targets:
+                u = str(t.get("url") or "").lower()
+                if t.get("type") == "page" and ("urban-vpn.com/thank-you" in u or "falais.com/rest/v1/redirect" in u):
+                    try:
+                        browser_cdp.call("Target.closeTarget", {"targetId": t["targetId"]}, timeout=3.0)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    @staticmethod
+    def _cdp_mouse_click(cdp: _SyncCDP, session_id: str, x: int, y: int) -> None:
+        for ev_type, clicks in (("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 1)):
+            params: Dict[str, Any] = {"type": ev_type, "x": int(x), "y": int(y)}
+            if clicks:
+                params["button"] = "left"
+                params["clickCount"] = clicks
+            cdp.call("Input.dispatchMouseEvent", params, timeout=4.0, session_id=session_id)
 
     def connect_to_country(
         self,
         country_name: str,
         country_code: str = "",
         *,
-        timeout: float = 45.0,
+        timeout: float = 48.0,
     ) -> Dict[str, Any]:
-        """Open Urban VPN popup via CDP, select ANY target country, connect, verify IP, and close popup."""
+        """Open Urban VPN popup via CDP, select ANY target country, connect, verify proxy + IP, and close popup."""
         cname, ccode = normalize_country(country_name, country_code)
         target_label = cname or country_name
         candidates = search_candidates_for_country(target_label, ccode)
@@ -1207,68 +1285,99 @@ class UrbanVPNManager:
 
         popup_url = self._get_popup_url()
         browser_cdp: Optional[_SyncCDP] = None
-        popup_cdp: Optional[_SyncCDP] = None
         target_id: Optional[str] = None
+        popup_sid: Optional[str] = None
         last_ui: Dict[str, Any] = {}
 
         try:
             browser_cdp = _SyncCDP(bws, timeout=10.0)
-            target_id, popup_ws = self._open_popup_tab(browser_cdp, popup_url)
+            self._close_urban_onboarding_tabs(browser_cdp)
+
+            # Open Urban VPN popup tab and attach directly on the browser CDP session
+            # (guarantees target_id is always tracked and closed in finally, with zero /json/list race).
+            created = browser_cdp.call("Target.createTarget", {"url": popup_url}, timeout=8.0)
+            target_id = str(created.get("targetId") or "")
+            if not target_id:
+                raise RuntimeError("CDP Target.createTarget returned empty targetId.")
             steps.append(f"opened_popup:{popup_url}")
-            popup_cdp = _SyncCDP(popup_ws, timeout=10.0)
+
+            att = browser_cdp.call(
+                "Target.attachToTarget",
+                {"targetId": target_id, "flatten": True},
+                timeout=8.0,
+            )
+            popup_sid = str(att.get("sessionId") or "")
+            if not popup_sid:
+                raise RuntimeError("CDP Target.attachToTarget returned empty sessionId.")
             try:
-                popup_cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=4.0)
+                browser_cdp.call("Runtime.enable", {}, timeout=4.0, session_id=popup_sid)
+                browser_cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=4.0, session_id=popup_sid)
             except Exception:
                 pass
 
-            # 1. Wait for Vue popup mount & dismiss any welcome/consent/interstitial screens
+            def eval_popup(expr: str, *, await_promise: bool = False, user_gesture: bool = False) -> Any:
+                return browser_cdp.eval_js(
+                    expr,
+                    timeout=8.0,
+                    await_promise=await_promise,
+                    user_gesture=user_gesture,
+                    session_id=popup_sid,
+                )
+
+            # 1. Wait for Vue popup mount & dismiss any welcome/consent/retry/interstitial screens
             mount_deadline = time.monotonic() + 18.0
             while time.monotonic() < mount_deadline:
-                last_ui = popup_cdp.eval_js(_POPUP_INSPECT_JS, timeout=6.0, await_promise=False) or {}
+                last_ui = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
                 if last_ui.get("has_play_button") or last_ui.get("has_location_view"):
-                    steps.append("main_ui_visible")
+                    steps.append(f"main_ui_visible:loc={last_ui.get('location_name', '')}")
                     break
                 if last_ui.get("ready"):
-                    dis = popup_cdp.eval_js(_POPUP_DISMISS_CONSENT_JS, timeout=6.0, await_promise=False, user_gesture=True) or {}
+                    dis = eval_popup(_POPUP_DISMISS_CONSENT_JS, user_gesture=True) or {}
                     act = dis.get("action")
                     if act == "main_ready":
                         steps.append("main_ui_visible")
                         break
                     if act in ("clicked", "dismissed", "clicked_close"):
                         steps.append(f"consent:{act}:{dis.get('label', '')}")
-                        time.sleep(0.9)
+                        time.sleep(1.0)
                         continue
                 time.sleep(0.5)
 
             # Give Urban VPN's chrome.runtime.onStartup handler a moment to finish settling
-            # (prevents the first Play click from being raced/cancelled right after Chrome launch).
-            time.sleep(1.5)
+            time.sleep(1.2)
 
-            connected_ui = False
+            connected_ok = False
             for attempt in range(1, 3):
-                last_ui = popup_cdp.eval_js(_POPUP_INSPECT_JS, timeout=6.0, await_promise=False) or {}
+                last_ui = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
                 cur_loc_name = str(last_ui.get("location_name") or "").strip()
+                cur_loc_code = str(last_ui.get("storage_loc_code") or "").strip()
+
+                # Already connected to the right country?
+                if last_ui.get("connected_any") and _countries_match(cur_loc_name, cur_loc_code, target_label, ccode):
+                    time.sleep(2.0)
+                    st_chk = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
+                    last_ui = st_chk
+                    if st_chk.get("connected_any"):
+                        connected_ok = True
+                        steps.append(f"a{attempt}:already_connected_stable")
+                        break
 
                 # 2. Select target country if not already selected in Urban VPN UI
-                already_selected = bool(cur_loc_name and _countries_match(cur_loc_name, "", target_label, ccode))
+                already_selected = bool(cur_loc_name and _countries_match(cur_loc_name, cur_loc_code, target_label, ccode))
                 if not already_selected:
-                    opened = popup_cdp.eval_js(_POPUP_OPEN_SELECTOR_JS, timeout=6.0, await_promise=False, user_gesture=True) or {}
+                    opened = eval_popup(_POPUP_OPEN_SELECTOR_JS, user_gesture=True) or {}
                     steps.append(f"a{attempt}:open_selector:{opened.get('opened')}")
                     time.sleep(0.6)
 
                     picked = False
                     for q in candidates:
-                        popup_cdp.eval_js(
+                        eval_popup(
                             f"({_POPUP_SEARCH_AND_SELECT_JS})({json.dumps(q)}, {json.dumps(candidates)})",
-                            timeout=6.0,
-                            await_promise=False,
                             user_gesture=True,
                         )
                         time.sleep(0.5)
-                        pick_res = popup_cdp.eval_js(
+                        pick_res = eval_popup(
                             f"({_POPUP_PICK_OPTION_JS})({json.dumps(candidates)})",
-                            timeout=6.0,
-                            await_promise=False,
                             user_gesture=True,
                         ) or {}
                         if pick_res.get("picked"):
@@ -1276,17 +1385,13 @@ class UrbanVPNManager:
                             steps.append(f"a{attempt}:picked:{pick_res.get('label')}:{pick_res.get('match')}")
                             break
                     if not picked:
-                        popup_cdp.eval_js(
+                        eval_popup(
                             f"({_POPUP_SEARCH_AND_SELECT_JS})('', {json.dumps(candidates)})",
-                            timeout=6.0,
-                            await_promise=False,
                             user_gesture=True,
                         )
                         time.sleep(0.5)
-                        pick_res = popup_cdp.eval_js(
+                        pick_res = eval_popup(
                             f"({_POPUP_PICK_OPTION_JS})({json.dumps(candidates)})",
-                            timeout=6.0,
-                            await_promise=False,
                             user_gesture=True,
                         ) or {}
                         if pick_res.get("picked"):
@@ -1304,44 +1409,61 @@ class UrbanVPNManager:
                 else:
                     steps.append(f"a{attempt}:location_already_selected:{cur_loc_name}")
 
-                # 3. Click Play/Connect button if not already playing or loading
-                play_res = popup_cdp.eval_js(_POPUP_CLICK_PLAY_JS, timeout=6.0, await_promise=False, user_gesture=True) or {}
-                steps.append(f"a{attempt}:play:{play_res}")
+                # 3. Click Play/Connect button (use JS click, plus real CDP mouse click if still idle)
+                st_before = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
+                if not st_before.get("connected_any") and not st_before.get("is_loading"):
+                    play_res = eval_popup(_POPUP_CLICK_PLAY_JS, user_gesture=True) or {}
+                    steps.append(f"a{attempt}:play_js:{play_res}")
+                    time.sleep(1.0)
+                    st_after = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
+                    if (
+                        not st_after.get("connected_any")
+                        and not st_after.get("is_loading")
+                        and isinstance(st_after.get("play_rect"), dict)
+                    ):
+                        px, py = st_after["play_rect"]["x"], st_after["play_rect"]["y"]
+                        try:
+                            self._cdp_mouse_click(browser_cdp, popup_sid, px, py)
+                            steps.append(f"a{attempt}:play_mouse:{px},{py}")
+                        except Exception as me:
+                            steps.append(f"a{attempt}:play_mouse_err:{me}")
 
-                # 4. Wait until Urban VPN finishes connecting AND stays stably connected for 2.5s
-                #    (handles Urban VPN's occasional first-click bounce back to 'Not connected').
+                # 4. Wait until Urban VPN finishes connecting — verify via BOTH chrome.proxy.settings
+                #    AND popup DOM, plus a 2.5s stability check so first-click bounces are retried.
                 conn_deadline = min(started + timeout, time.monotonic() + 20.0)
                 attempt_connected = False
                 while time.monotonic() < conn_deadline:
-                    st = popup_cdp.eval_js(_POPUP_INSPECT_JS, timeout=6.0, await_promise=False) or {}
+                    st = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
                     last_ui = st
-                    if st.get("is_playing"):
+                    if st.get("connected_any"):
                         time.sleep(2.5)
-                        st2 = popup_cdp.eval_js(_POPUP_INSPECT_JS, timeout=6.0, await_promise=False) or {}
+                        st2 = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
                         last_ui = st2
-                        if st2.get("is_playing"):
+                        if st2.get("connected_any"):
                             attempt_connected = True
-                            steps.append(f"a{attempt}:ui_connected_stable")
+                            steps.append(
+                                f"a{attempt}:connected_stable(ui={st2.get('is_playing')},proxy={st2.get('proxy_active')},sw={st2.get('urban_connection')})"
+                            )
                             break
                         steps.append(f"a{attempt}:bounced_disconnected")
                         break
                     if not st.get("has_play_button") and st.get("ready"):
-                        dis = popup_cdp.eval_js(_POPUP_DISMISS_CONSENT_JS, timeout=6.0, await_promise=False, user_gesture=True) or {}
+                        dis = eval_popup(_POPUP_DISMISS_CONSENT_JS, user_gesture=True) or {}
                         if dis.get("action") in ("clicked", "dismissed", "clicked_close"):
                             steps.append(f"a{attempt}:post_play_consent:{dis.get('action')}")
                             time.sleep(1.0)
-                            popup_cdp.eval_js(_POPUP_CLICK_PLAY_JS, timeout=6.0, await_promise=False, user_gesture=True)
+                            eval_popup(_POPUP_CLICK_PLAY_JS, user_gesture=True)
                     time.sleep(1.0)
 
                 if attempt_connected:
-                    connected_ui = True
+                    connected_ok = True
                     break
                 if attempt < 2 and time.monotonic() < started + timeout - 5.0:
-                    time.sleep(1.5)
+                    time.sleep(1.2)
 
             # 5. Verify live proxy + exit IP via extension service worker
             live = self.inspect_live_state(check_ip=True)
-            is_connected = bool(connected_ui or live.get("connected"))
+            is_connected = bool(connected_ok or live.get("connected"))
             final_country = live.get("current_country") or str(last_ui.get("location_name") or "").strip() or target_label
             final_code = live.get("current_country_code") or ccode
             final_ip = live.get("current_ip", "")
@@ -1353,8 +1475,16 @@ class UrbanVPNManager:
                     self._state["last_vpn_ip"] = final_ip or self._state.get("last_vpn_ip", "")
                     self._state["last_country"] = final_country
                     self._state["last_country_code"] = final_code
+                    self._live.update({
+                        "connected": True,
+                        "proxy_active": True,
+                        "current_country": final_country,
+                        "current_country_code": final_code,
+                        "current_ip": final_ip,
+                        "checked_at": time.time(),
+                    })
                 print(
-                    f"[vpn] Urban VPN connected to {final_country} ({final_code or '?'}) IP={final_ip or 'verifying'}.",
+                    f"[vpn] Urban VPN connected to {final_country} ({final_code or '?'}) IP={final_ip or 'verifying'} steps={steps}.",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -1392,17 +1522,21 @@ class UrbanVPNManager:
                 "ui": last_ui,
             }
             self._last_reconnect_result = res
-            print(f"[vpn] Reconnect error for {target_label}: {exc}", file=sys.stderr, flush=True)
+            print(f"[vpn] Reconnect error for {target_label}: {exc} steps={steps}", file=sys.stderr, flush=True)
             return res
         finally:
-            if popup_cdp is not None:
-                popup_cdp.close()
             if browser_cdp is not None:
+                if popup_sid:
+                    try:
+                        browser_cdp.call("Target.detachFromTarget", {"sessionId": popup_sid}, timeout=3.0)
+                    except Exception:
+                        pass
                 if target_id:
                     try:
                         browser_cdp.call("Target.closeTarget", {"targetId": target_id}, timeout=4.0)
                     except Exception:
                         pass
+                self._close_urban_onboarding_tabs(browser_cdp)
                 browser_cdp.close()
 
     def ensure_connected_on_boot(self) -> Dict[str, Any]:

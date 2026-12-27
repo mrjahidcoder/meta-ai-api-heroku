@@ -61,7 +61,7 @@ from session_store import (
 )
 from vpn_manager import UrbanVPNManager
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 NOVNC_BACKEND = os.getenv("NOVNC_BACKEND", "http://127.0.0.1:6080").rstrip("/")
 CDP_URL = os.getenv("CDP_URL", "http://127.0.0.1:9222").strip()
