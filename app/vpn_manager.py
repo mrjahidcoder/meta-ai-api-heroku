@@ -516,22 +516,37 @@ _SW_INSPECT_JS = r"""
         return v;
     };
 
-    const extractLoc = (obj) => {
-        if (!obj || typeof obj !== "object") return;
-        const loc = obj.location || obj.currentLocation || obj.selectedLocation || obj;
-        if (loc && typeof loc === "object") {
-            const name = loc.name || loc.title || loc.countryName || loc.country || "";
-            const code = loc.code || loc.countryCode || loc.isoCode || loc.iso || "";
-            if (typeof name === "string" && name.trim() && !out.urban_location_name) {
-                out.urban_location_name = name.trim();
-            }
-            if (typeof code === "string" && code.trim() && code.trim().length <= 4 && !out.urban_location_code) {
-                out.urban_location_code = code.trim().toUpperCase();
+    const unwrapStr = (v) => {
+        if (typeof v === "string") return v.trim();
+        if (v && typeof v === "object") {
+            for (const k of ["value", "_value", "name", "_name", "title", "code", "_code", "iso2"]) {
+                if (typeof v[k] === "string" && v[k].trim()) return v[k].trim();
             }
         }
-        const conn = obj.connection || obj.state || obj.status || "";
-        if (typeof conn === "string" && conn.trim() && !out.urban_connection) {
-            out.urban_connection = conn.trim().toUpperCase();
+        return "";
+    };
+
+    const extractLoc = (obj, depth = 0) => {
+        if (!obj || typeof obj !== "object" || depth > 4) return;
+        const conn = unwrapStr(obj.connection || obj.state || obj.status);
+        if (conn && /^(CONNECTED|CONNECTING|DISCONNECTED|DISCONNECTING|INITIAL)$/i.test(conn) && !out.urban_connection) {
+            out.urban_connection = conn.toUpperCase();
+        }
+        const loc = obj.location || obj.currentLocation || obj.selectedLocation || obj;
+        if (loc && typeof loc === "object") {
+            const name = unwrapStr(loc.name || loc._name || loc.title || loc.countryName || loc.country);
+            const code = unwrapStr(loc.code || loc._code || loc.countryCode || loc.isoCode || loc.iso || loc.iso2);
+            if (name && name.toUpperCase() !== "ROOT" && name.toUpperCase() !== "AUTO SERVER" && !out.urban_location_name) {
+                out.urban_location_name = name;
+            }
+            if (code && code.length <= 4 && code.toUpperCase() !== "ROOT" && code.toUpperCase() !== "AUTO" && !out.urban_location_code) {
+                out.urban_location_code = code.toUpperCase();
+            }
+        }
+        for (const sub of Object.values(obj)) {
+            if (sub && typeof sub === "object" && !Array.isArray(sub)) {
+                extractLoc(sub, depth + 1);
+            }
         }
     };
 
@@ -540,11 +555,11 @@ _SW_INSPECT_JS = r"""
             const all = await chrome.storage.local.get(null);
             out.raw_storage_keys = Object.keys(all || {}).slice(0, 60);
             for (const key of [
+                "CURRENT_PROXY_LOCATION",
                 "LOCATION_PROCESSOR_STATE",
                 "LOCATION_STORAGE_ACTIVE",
                 "LOCATION_STORAGE_CURRENT",
                 "location_storage_current",
-                "CURRENT_PROXY_LOCATION",
             ]) {
                 if (all && all[key] !== undefined) {
                     const parsed = tryParse(all[key]);
@@ -973,11 +988,26 @@ class UrbanVPNManager:
         cdp: Optional[_SyncCDP] = None
         try:
             cdp = _SyncCDP(bws, timeout=8.0)
-            targets = (cdp.call("Target.getTargets", timeout=5.0) or {}).get("targetInfos") or []
+            try:
+                targets = (
+                    cdp.call(
+                        "Target.getTargets",
+                        {
+                            "filter": [
+                                {"type": "service_worker", "exclude": False},
+                                {"type": "background_page", "exclude": False},
+                            ]
+                        },
+                        timeout=5.0,
+                    )
+                    or {}
+                ).get("targetInfos") or []
+            except Exception:
+                targets = (cdp.call("Target.getTargets", timeout=5.0) or {}).get("targetInfos") or []
             sw_target = None
             ext_prefix = f"chrome-extension://{self.extension_id}/"
             for t in targets:
-                if t.get("type") == "service_worker" and str(t.get("url") or "").startswith(ext_prefix):
+                if t.get("type") in ("service_worker", "background_page") and str(t.get("url") or "").startswith(ext_prefix):
                     sw_target = t
                     break
             if sw_target:
@@ -989,6 +1019,10 @@ class UrbanVPNManager:
                 )
                 sid = att.get("sessionId")
                 if sid:
+                    try:
+                        cdp.call("Runtime.enable", {}, timeout=4.0, session_id=sid)
+                    except Exception:
+                        pass
                     js = _SW_INSPECT_JS.replace("__CHECK_IP__", "true" if check_ip else "false")
                     val = cdp.eval_js(js, timeout=12.0 if check_ip else 6.0, await_promise=True, session_id=sid)
                     if isinstance(val, dict):
@@ -1188,7 +1222,7 @@ class UrbanVPNManager:
                 pass
 
             # 1. Wait for Vue popup mount & dismiss any welcome/consent/interstitial screens
-            mount_deadline = time.monotonic() + 15.0
+            mount_deadline = time.monotonic() + 18.0
             while time.monotonic() < mount_deadline:
                 last_ui = popup_cdp.eval_js(_POPUP_INSPECT_JS, timeout=6.0, await_promise=False) or {}
                 if last_ui.get("has_play_button") or last_ui.get("has_location_view"):
@@ -1206,85 +1240,104 @@ class UrbanVPNManager:
                         continue
                 time.sleep(0.5)
 
-            last_ui = popup_cdp.eval_js(_POPUP_INSPECT_JS, timeout=6.0, await_promise=False) or {}
-            cur_loc_name = str(last_ui.get("location_name") or "").strip()
+            # Give Urban VPN's chrome.runtime.onStartup handler a moment to finish settling
+            # (prevents the first Play click from being raced/cancelled right after Chrome launch).
+            time.sleep(1.5)
 
-            # 2. Select target country if not already selected in Urban VPN UI
-            already_selected = bool(cur_loc_name and _countries_match(cur_loc_name, "", target_label, ccode))
-            if not already_selected:
-                opened = popup_cdp.eval_js(_POPUP_OPEN_SELECTOR_JS, timeout=6.0, await_promise=False, user_gesture=True) or {}
-                steps.append(f"open_selector:{opened.get('opened')}")
-                time.sleep(0.6)
-
-                picked = False
-                for q in candidates:
-                    popup_cdp.eval_js(
-                        f"({_POPUP_SEARCH_AND_SELECT_JS})({json.dumps(q)}, {json.dumps(candidates)})",
-                        timeout=6.0,
-                        await_promise=False,
-                        user_gesture=True,
-                    )
-                    time.sleep(0.5)
-                    pick_res = popup_cdp.eval_js(
-                        f"({_POPUP_PICK_OPTION_JS})({json.dumps(candidates)})",
-                        timeout=6.0,
-                        await_promise=False,
-                        user_gesture=True,
-                    ) or {}
-                    if pick_res.get("picked"):
-                        picked = True
-                        steps.append(f"picked:{pick_res.get('label')}:{pick_res.get('match')}")
-                        break
-                if not picked:
-                    # Clear search input and scan full country list as fallback
-                    popup_cdp.eval_js(
-                        f"({_POPUP_SEARCH_AND_SELECT_JS})('', {json.dumps(candidates)})",
-                        timeout=6.0,
-                        await_promise=False,
-                        user_gesture=True,
-                    )
-                    time.sleep(0.5)
-                    pick_res = popup_cdp.eval_js(
-                        f"({_POPUP_PICK_OPTION_JS})({json.dumps(candidates)})",
-                        timeout=6.0,
-                        await_promise=False,
-                        user_gesture=True,
-                    ) or {}
-                    if pick_res.get("picked"):
-                        picked = True
-                        steps.append(f"picked_full:{pick_res.get('label')}:{pick_res.get('match')}")
-                    else:
-                        steps.append(f"country_not_found:sample={pick_res.get('sample')}")
-                if not picked:
-                    raise RuntimeError(f"Country '{target_label}' not found or unavailable in Urban VPN location list.")
-
-                # Give Urban VPN 2.5s (selecting a location often starts connecting automatically)
-                time.sleep(2.5)
-            else:
-                steps.append(f"location_already_selected:{cur_loc_name}")
-
-            # 3. Click Play/Connect button if not already playing or loading
-            play_res = popup_cdp.eval_js(_POPUP_CLICK_PLAY_JS, timeout=6.0, await_promise=False, user_gesture=True) or {}
-            steps.append(f"play:{play_res}")
-
-            # 4. Wait until Urban VPN finishes connecting
-            conn_deadline = min(started + timeout, time.monotonic() + 24.0)
             connected_ui = False
-            while time.monotonic() < conn_deadline:
-                st = popup_cdp.eval_js(_POPUP_INSPECT_JS, timeout=6.0, await_promise=False) or {}
-                last_ui = st
-                if st.get("is_playing"):
+            for attempt in range(1, 3):
+                last_ui = popup_cdp.eval_js(_POPUP_INSPECT_JS, timeout=6.0, await_promise=False) or {}
+                cur_loc_name = str(last_ui.get("location_name") or "").strip()
+
+                # 2. Select target country if not already selected in Urban VPN UI
+                already_selected = bool(cur_loc_name and _countries_match(cur_loc_name, "", target_label, ccode))
+                if not already_selected:
+                    opened = popup_cdp.eval_js(_POPUP_OPEN_SELECTOR_JS, timeout=6.0, await_promise=False, user_gesture=True) or {}
+                    steps.append(f"a{attempt}:open_selector:{opened.get('opened')}")
+                    time.sleep(0.6)
+
+                    picked = False
+                    for q in candidates:
+                        popup_cdp.eval_js(
+                            f"({_POPUP_SEARCH_AND_SELECT_JS})({json.dumps(q)}, {json.dumps(candidates)})",
+                            timeout=6.0,
+                            await_promise=False,
+                            user_gesture=True,
+                        )
+                        time.sleep(0.5)
+                        pick_res = popup_cdp.eval_js(
+                            f"({_POPUP_PICK_OPTION_JS})({json.dumps(candidates)})",
+                            timeout=6.0,
+                            await_promise=False,
+                            user_gesture=True,
+                        ) or {}
+                        if pick_res.get("picked"):
+                            picked = True
+                            steps.append(f"a{attempt}:picked:{pick_res.get('label')}:{pick_res.get('match')}")
+                            break
+                    if not picked:
+                        popup_cdp.eval_js(
+                            f"({_POPUP_SEARCH_AND_SELECT_JS})('', {json.dumps(candidates)})",
+                            timeout=6.0,
+                            await_promise=False,
+                            user_gesture=True,
+                        )
+                        time.sleep(0.5)
+                        pick_res = popup_cdp.eval_js(
+                            f"({_POPUP_PICK_OPTION_JS})({json.dumps(candidates)})",
+                            timeout=6.0,
+                            await_promise=False,
+                            user_gesture=True,
+                        ) or {}
+                        if pick_res.get("picked"):
+                            picked = True
+                            steps.append(f"a{attempt}:picked_full:{pick_res.get('label')}:{pick_res.get('match')}")
+                        else:
+                            steps.append(f"a{attempt}:country_not_found:sample={pick_res.get('sample')}")
+                    if not picked:
+                        if attempt < 2:
+                            time.sleep(1.5)
+                            continue
+                        raise RuntimeError(f"Country '{target_label}' not found or unavailable in Urban VPN location list.")
+
+                    time.sleep(2.0)
+                else:
+                    steps.append(f"a{attempt}:location_already_selected:{cur_loc_name}")
+
+                # 3. Click Play/Connect button if not already playing or loading
+                play_res = popup_cdp.eval_js(_POPUP_CLICK_PLAY_JS, timeout=6.0, await_promise=False, user_gesture=True) or {}
+                steps.append(f"a{attempt}:play:{play_res}")
+
+                # 4. Wait until Urban VPN finishes connecting AND stays stably connected for 2.5s
+                #    (handles Urban VPN's occasional first-click bounce back to 'Not connected').
+                conn_deadline = min(started + timeout, time.monotonic() + 20.0)
+                attempt_connected = False
+                while time.monotonic() < conn_deadline:
+                    st = popup_cdp.eval_js(_POPUP_INSPECT_JS, timeout=6.0, await_promise=False) or {}
+                    last_ui = st
+                    if st.get("is_playing"):
+                        time.sleep(2.5)
+                        st2 = popup_cdp.eval_js(_POPUP_INSPECT_JS, timeout=6.0, await_promise=False) or {}
+                        last_ui = st2
+                        if st2.get("is_playing"):
+                            attempt_connected = True
+                            steps.append(f"a{attempt}:ui_connected_stable")
+                            break
+                        steps.append(f"a{attempt}:bounced_disconnected")
+                        break
+                    if not st.get("has_play_button") and st.get("ready"):
+                        dis = popup_cdp.eval_js(_POPUP_DISMISS_CONSENT_JS, timeout=6.0, await_promise=False, user_gesture=True) or {}
+                        if dis.get("action") in ("clicked", "dismissed", "clicked_close"):
+                            steps.append(f"a{attempt}:post_play_consent:{dis.get('action')}")
+                            time.sleep(1.0)
+                            popup_cdp.eval_js(_POPUP_CLICK_PLAY_JS, timeout=6.0, await_promise=False, user_gesture=True)
+                    time.sleep(1.0)
+
+                if attempt_connected:
                     connected_ui = True
-                    steps.append("ui_connected")
                     break
-                # Handle any consent/interruption dialog that popped up upon clicking Play
-                if not st.get("has_play_button") and st.get("ready"):
-                    dis = popup_cdp.eval_js(_POPUP_DISMISS_CONSENT_JS, timeout=6.0, await_promise=False, user_gesture=True) or {}
-                    if dis.get("action") in ("clicked", "dismissed", "clicked_close"):
-                        steps.append(f"post_play_consent:{dis.get('action')}")
-                        time.sleep(1.0)
-                        popup_cdp.eval_js(_POPUP_CLICK_PLAY_JS, timeout=6.0, await_promise=False, user_gesture=True)
-                time.sleep(1.0)
+                if attempt < 2 and time.monotonic() < started + timeout - 5.0:
+                    time.sleep(1.5)
 
             # 5. Verify live proxy + exit IP via extension service worker
             live = self.inspect_live_state(check_ip=True)
@@ -1381,19 +1434,16 @@ class UrbanVPNManager:
 
         pref_active, pref_sig = self._read_preferences_proxy_mode()
         now = time.monotonic()
-        sig_changed = bool(pref_sig and pref_sig != self._last_proxy_sig)
-        need_ip_check = sig_changed or (now - self._last_ip_check_at >= 60.0)
+        need_periodic_ip = (now - self._last_ip_check_at >= 60.0)
 
-        live = self.inspect_live_state(check_ip=need_ip_check)
+        # Fast ~15ms inspection FIRST (no external HTTP wait) so even if the user closes Chrome
+        # 2 seconds after clicking Connect in Urban VPN, we detect & persist the country immediately!
+        live = self.inspect_live_state(check_ip=False)
         sw_sig = str(live.get("proxy_signature") or "")
         effective_sig = sw_sig or pref_sig
-        if effective_sig and effective_sig != self._last_proxy_sig:
+        sig_changed = bool(effective_sig and effective_sig != self._last_proxy_sig)
+        if effective_sig:
             self._last_proxy_sig = effective_sig
-            if not need_ip_check and live.get("connected"):
-                live = self.inspect_live_state(check_ip=True)
-                need_ip_check = True
-        if need_ip_check:
-            self._last_ip_check_at = now
 
         if not live.get("extension_installed"):
             return {"action": "extension_not_installed"}
@@ -1404,18 +1454,20 @@ class UrbanVPNManager:
             cur_code = str(live.get("current_country_code") or "").strip().upper()
             cur_ip = str(live.get("current_ip") or "").strip()
 
-            # If we saw proxy active but didn't have country/IP yet, run one immediate IP check
-            if not cur_country and not need_ip_check:
+            # Only block on live GeoIP fetch if Urban VPN storage didn't already give us the country,
+            # OR if the proxy changed / periodic 60s refresh is due AFTER fast-saving known country.
+            if not cur_country:
                 live = self.inspect_live_state(check_ip=True)
                 self._last_ip_check_at = time.monotonic()
                 cur_country = str(live.get("current_country") or "").strip()
                 cur_code = str(live.get("current_country_code") or "").strip().upper()
                 cur_ip = str(live.get("current_ip") or "").strip()
 
-            # Ignore if exit IP is identical to Heroku host IP and no Urban location is active
+            # Ignore if exit IP is identical to Heroku host IP and no Urban proxy is active
             if cur_ip and self._host_ip and cur_ip == self._host_ip and not live.get("proxy_active"):
                 return {"action": "direct_host_ip"}
 
+            saved_now = None
             if cur_country and not self.env_country:
                 with self._lock:
                     prev_enabled = bool(self._state.get("sticky_enabled"))
@@ -1423,7 +1475,7 @@ class UrbanVPNManager:
                     prev_code = str(self._state.get("target_country_code") or "")
                 changed = (not prev_enabled) or (not _countries_match(prev_country, prev_code, cur_country, cur_code))
                 if changed:
-                    snap = self._save_sticky_state(
+                    saved_now = self._save_sticky_state(
                         sticky_enabled=True,
                         country=cur_country,
                         country_code=cur_code,
@@ -1432,7 +1484,7 @@ class UrbanVPNManager:
                     )
                     print(
                         f"[vpn] Learned & saved new sticky Urban VPN country from noVNC: "
-                        f"{snap['target_country']} ({snap['target_country_code'] or '?'}) IP={cur_ip or '?'}.",
+                        f"{saved_now['target_country']} ({saved_now['target_country_code'] or '?'}) IP={cur_ip or '?'}.",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -1441,20 +1493,47 @@ class UrbanVPNManager:
                             on_state_saved()
                         except Exception:
                             pass
-                    return {"action": "learned_country", "state": snap}
+
+            # Refresh verified exit IP in the background when proxy changed or every 60s
+            # (does not delay saving the sticky country above).
+            if (sig_changed or need_periodic_ip or not cur_ip) and cur_country:
+                ip_live = self.inspect_live_state(check_ip=True)
+                self._last_ip_check_at = time.monotonic()
+                verified_ip = str(ip_live.get("current_ip") or "").strip()
+                verified_cc = str(ip_live.get("current_country_code") or "").strip().upper()
+                verified_cn = str(ip_live.get("current_country") or "").strip()
+                if verified_ip and verified_ip != cur_ip:
+                    cur_ip = verified_ip
+                    with self._lock:
+                        self._state["last_vpn_ip"] = verified_ip
+                if verified_cn and not self.env_country and not _countries_match(cur_country, cur_code, verified_cn, verified_cc):
+                    saved_now = self._save_sticky_state(
+                        sticky_enabled=True,
+                        country=verified_cn,
+                        country_code=verified_cc,
+                        vpn_ip=cur_ip,
+                        source="novnc",
+                    )
+
+            if saved_now is not None:
+                return {"action": "learned_country", "state": saved_now}
             return {"action": "connected_ok", "country": cur_country, "country_code": cur_code, "ip": cur_ip}
 
-        # Disconnected right now
+        # Disconnected right now — require ~25 seconds of continuous disconnection before
+        # reconnecting during live browsing so we never fight the user while they switch countries.
         self._disconnected_streak += 1
         if not self.has_sticky_target():
             return {"action": "disconnected_no_sticky"}
 
-        # Wait 2 consecutive checks (~30-40s) before reconnecting during live browsing so we
-        # never fight the user while they are manually switching countries inside noVNC.
-        if self._disconnected_streak < 2:
-            return {"action": "disconnected_waiting_grace", "streak": self._disconnected_streak}
+        if self._disconnected_streak == 1:
+            self._disconnected_since = now
+            return {"action": "disconnected_waiting_grace", "elapsed_sec": 0.0}
 
-        cooldown = 60.0 if self._consecutive_failures < 3 else 180.0
+        elapsed_disc = now - getattr(self, "_disconnected_since", now)
+        if elapsed_disc < 25.0:
+            return {"action": "disconnected_waiting_grace", "elapsed_sec": round(elapsed_disc, 1)}
+
+        cooldown = 45.0 if self._consecutive_failures < 3 else 150.0
         if (now - self._last_reconnect_at) < cooldown:
             return {"action": "reconnect_cooldown", "retry_in_sec": round(cooldown - (now - self._last_reconnect_at), 1)}
 
@@ -1505,14 +1584,69 @@ class UrbanVPNManager:
             }
 
 
+def clear_stale_proxy_prefs(profile_dir: Path, extension_id: str = URBAN_VPN_EXT_ID) -> bool:
+    """Remove stale fixed_servers/pac_script proxy left behind from a previous Chrome process.
+
+    Urban VPN intentionally resets chrome.proxy on startup (chrome.runtime.onStartup),
+    but Chrome can fire early page/background requests BEFORE onStartup runs, causing a
+    blocking 'The proxy http://... requires a username and password' Sign-In popup.
+    Clearing stale proxy prefs right before launching Chrome eliminates that popup completely.
+    """
+    changed = False
+    for rel in ("Default/Preferences",):
+        pref_path = profile_dir / rel
+        if not pref_path.is_file():
+            continue
+        try:
+            data = json.loads(pref_path.read_text(encoding="utf-8", errors="ignore"))
+            if not isinstance(data, dict):
+                continue
+            modified = False
+            if isinstance(data.get("proxy"), dict) and data["proxy"].get("mode") in ("fixed_servers", "pac_script"):
+                data["proxy"] = {"mode": "direct"}
+                modified = True
+            ext_settings = (data.get("extensions") or {}).get("settings")
+            if isinstance(ext_settings, dict):
+                ext_entry = ext_settings.get(extension_id)
+                if isinstance(ext_entry, dict):
+                    eprefs = ext_entry.get("preferences")
+                    if isinstance(eprefs, dict) and isinstance(eprefs.get("proxy"), dict):
+                        if eprefs["proxy"].get("mode") in ("fixed_servers", "pac_script"):
+                            eprefs["proxy"] = {"mode": "direct"}
+                            modified = True
+            if modified:
+                tmp = pref_path.with_name(pref_path.name + ".vpn_tmp")
+                tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+                os.replace(tmp, pref_path)
+                changed = True
+        except Exception as exc:
+            print(f"[vpn] Warning: could not clear stale proxy in {rel}: {exc}", file=sys.stderr, flush=True)
+    return changed
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Urban VPN sticky country helper for Heroku Chrome noVNC.")
-    parser.add_argument("action", choices=("has-sticky", "status"))
+    parser.add_argument("action", choices=("has-sticky", "status", "clear-stale-proxy"))
+    parser.add_argument("--profile", default=os.getenv("CHROME_PROFILE_DIR", "/tmp/chrome-profile"))
     args = parser.parse_args(argv)
+    if args.action == "clear-stale-proxy":
+        cleared = clear_stale_proxy_prefs(
+            Path(args.profile),
+            extension_id=os.getenv("VPN_EXTENSION_ID", "").strip() or URBAN_VPN_EXT_ID,
+        )
+        if cleared:
+            print("[vpn] Cleared stale proxy entry from Chrome Preferences before browser start.", file=sys.stderr, flush=True)
+        return 0
     if args.action == "has-sticky":
+        if os.getenv("CHROME_DISABLE_EXTENSIONS", "0").strip() == "1":
+            return 1
         if os.getenv("VPN_AUTO_RECONNECT", "1").strip().lower() in ("0", "false", "no", "off"):
             return 1
         if os.getenv("VPN_COUNTRY", "").strip():
+            return 0
+        # Check fast local cache first (survives in-dyno tab closes / Chrome restarts with 0ms DB latency)
+        local = _VPNStateStore._read_local()
+        if isinstance(local, dict) and local.get("sticky_enabled") and local.get("target_country"):
             return 0
         store = _VPNStateStore()
         saved = store.load()
@@ -1521,7 +1655,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     mgr = UrbanVPNManager(
         cdp_url=os.getenv("CDP_URL", "http://127.0.0.1:9222"),
-        profile_dir=Path(os.getenv("CHROME_PROFILE_DIR", "/tmp/chrome-profile")),
+        profile_dir=Path(args.profile),
     )
     print(json.dumps(mgr.status_payload(refresh_live=True), indent=2))
     return 0

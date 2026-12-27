@@ -118,6 +118,9 @@ DISP_NUM="0"
 start_browser() {
   rm -f "${CHROME_PROFILE}"/Singleton* 2>/dev/null || true
   rm -rf "${CHROME_CACHE:?}"/* 2>/dev/null || true
+  # Strip stale Urban VPN fixed_servers proxy from Preferences before launching Chrome
+  # so Chrome never shows a blocking "The proxy requires a username and password" Sign-In popup.
+  PYTHONPATH="/app" /opt/venv/bin/python /app/vpn_manager.py clear-stale-proxy --profile "$CHROME_PROFILE" || true
   local launch_url="${1:-$CHROME_LAUNCH_URL}"
   setsid google-chrome-stable "${CHROME_FLAGS[@]}" -- "${launch_url}" >/tmp/chrome.log 2>&1 &
   BROWSER_PID=$!
@@ -178,9 +181,13 @@ restore_profile_before_chrome() {
 }
 
 has_sticky_vpn_before_chrome() {
+  [[ "${CHROME_DISABLE_EXTENSIONS:-0}" != "1" ]] || return 1
   [[ "${VPN_AUTO_RECONNECT:-1}" == "1" ]] || return 1
   if [[ -n "${VPN_COUNTRY:-}" ]]; then
     return 0
+  fi
+  if [[ -f "/tmp/.vpn_state.json" ]]; then
+    PYTHONPATH="/app" /opt/venv/bin/python /app/vpn_manager.py has-sticky >/dev/null 2>&1 && return 0
   fi
   [[ -n "${DATABASE_URL:-}${POSTGRES_URL:-}${UPSTASH_REDIS_REST_URL:-}${SESSION_STORE_URL:-}" ]] || return 1
   PYTHONPATH="/app" /opt/venv/bin/python /app/vpn_manager.py has-sticky >/dev/null 2>&1

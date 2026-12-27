@@ -61,14 +61,14 @@ from session_store import (
 )
 from vpn_manager import UrbanVPNManager
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 NOVNC_BACKEND = os.getenv("NOVNC_BACKEND", "http://127.0.0.1:6080").rstrip("/")
 CDP_URL = os.getenv("CDP_URL", "http://127.0.0.1:9222").strip()
 CHROME_PROFILE_DIR = Path(os.getenv("CHROME_PROFILE_DIR", "/tmp/chrome-profile"))
 SESSION_SYNC_INTERVAL_SEC = max(10, int(os.getenv("SESSION_SYNC_INTERVAL_SEC", "15") or "15"))
 PROFILE_SYNC_INTERVAL_SEC = max(60, int(os.getenv("PROFILE_SYNC_INTERVAL_SEC", "180") or "180"))
-VPN_CHECK_INTERVAL_SEC = max(10, int(os.getenv("VPN_CHECK_INTERVAL_SEC", "20") or "20"))
+VPN_CHECK_INTERVAL_SEC = max(2, int(os.getenv("VPN_CHECK_INTERVAL_SEC", "2") or "2"))
 DEFAULT_META_MODE = normalize_mode(os.getenv("META_AI_DEFAULT_MODE", "instant"), default="instant")
 _RAW_SYNC_DEADLINE = int(os.getenv("SYNC_CHAT_DEADLINE_SEC", "26") or "26")
 SYNC_CHAT_DEADLINE_SEC = _RAW_SYNC_DEADLINE if _RAW_SYNC_DEADLINE > 0 else None
@@ -409,11 +409,16 @@ def _vpn_boot_connect() -> Dict[str, Any]:
 
 
 def _vpn_periodic_check(chrome_restarted: bool = False) -> Dict[str, Any]:
+    if chrome_restarted:
+        # Close stale CDP websocket handle from the exited Chrome instance first!
+        _shutdown_client()
     res = _vpn_manager.periodic_tick(
         chrome_restarted=chrome_restarted,
         on_state_saved=_mark_profile_dirty,
     )
-    if chrome_restarted and res.get("connected"):
+    if chrome_restarted:
+        # Always navigate the freshly restarted Chrome instance from about:blank back to Meta AI
+        # (after Urban VPN reconnects, or immediately if no sticky VPN was configured).
         _reload_meta_ai_if_attached()
     return res
 
@@ -892,17 +897,17 @@ async def _session_sync_loop() -> None:
             await loop.run_in_executor(_executor, _ensure_page_loaded_best_effort)
 
     next_periodic = time.monotonic() + 5.0
-    next_vpn_check = time.monotonic() + 8.0
+    next_vpn_check = time.monotonic() + 2.0
     while True:
         await asyncio.sleep(1.0)
         if _is_worker_busy():
             continue
         now = time.monotonic()
 
-        # Detect Chrome crash or RAM-watchdog restart BEFORE navigating/saving cookies,
-        # so Urban VPN reconnects to the sticky country first.
+        # Detect Chrome exit/restart (e.g. closing the last tab, crash, or RAM watchdog)
+        # within 2 seconds so Urban VPN reconnects to the sticky country immediately.
         chrome_restarted = False
-        if now >= next_periodic or now >= next_vpn_check:
+        if now >= next_vpn_check or now >= next_periodic:
             ws_now = await _probe_browser_ws()
             if ws_now and _last_browser_ws and ws_now != _last_browser_ws:
                 chrome_restarted = True
@@ -913,6 +918,8 @@ async def _session_sync_loop() -> None:
                 except Exception as exc:
                     print(f"[vpn] Post-restart reconnect failed: {exc}", file=sys.stderr, flush=True)
                 next_vpn_check = time.monotonic() + VPN_CHECK_INTERVAL_SEC
+            elif ws_now and not _last_browser_ws:
+                _last_browser_ws = ws_now
 
         if not chrome_restarted and now >= next_vpn_check:
             try:
