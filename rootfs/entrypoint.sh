@@ -177,6 +177,15 @@ restore_profile_before_chrome() {
   PYTHONPATH="/app" /opt/venv/bin/python /app/profile_sync.py restore --profile "$CHROME_PROFILE" --retries 3
 }
 
+has_sticky_vpn_before_chrome() {
+  [[ "${VPN_AUTO_RECONNECT:-1}" == "1" ]] || return 1
+  if [[ -n "${VPN_COUNTRY:-}" ]]; then
+    return 0
+  fi
+  [[ -n "${DATABASE_URL:-}${POSTGRES_URL:-}${UPSTASH_REDIS_REST_URL:-}${SESSION_STORE_URL:-}" ]] || return 1
+  PYTHONPATH="/app" /opt/venv/bin/python /app/vpn_manager.py has-sticky >/dev/null 2>&1
+}
+
 cleanup() {
   trap - EXIT INT TERM
   echo "[entrypoint] Shutting down..."
@@ -262,13 +271,14 @@ main() {
   WIN_W="${VNC_RESOLUTION%x*}"
   WIN_H="${VNC_RESOLUTION#*x}"
   VNC_FRAMERATE="$(clamp_int "${VNC_FRAMERATE:-5}" 5 1 60 "VNC_FRAMERATE")"
-  MEMORY_LIMIT_MB="$(clamp_int "${MEMORY_LIMIT_MB:-600}" 600 0 16384 "MEMORY_LIMIT_MB")"
+  MEMORY_LIMIT_MB="$(clamp_int "${MEMORY_LIMIT_MB:-650}" 650 0 16384 "MEMORY_LIMIT_MB")"
   CHROME_JS_MAX_MB="$(clamp_int "${CHROME_JS_MAX_MB:-256}" 256 64 2048 "CHROME_JS_MAX_MB")"
   CHROME_RENDERER_LIMIT="$(clamp_int "${CHROME_RENDERER_LIMIT:-1}" 1 1 8 "CHROME_RENDERER_LIMIT")"
   CHROME_LOW_END_MODE="${CHROME_LOW_END_MODE:-0}"
   export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
-  CHROME_DISABLE_EXTENSIONS="${CHROME_DISABLE_EXTENSIONS:-1}"
+  CHROME_DISABLE_EXTENSIONS="${CHROME_DISABLE_EXTENSIONS:-0}"
   CHROME_ENABLE_SYNC="${CHROME_ENABLE_SYNC:-0}"
+  VPN_AUTO_RECONNECT="${VPN_AUTO_RECONNECT:-1}"
   VNC_SHARED="${VNC_SHARED:-0}"
   VNC_TITLE="${VNC_TITLE:-Meta AI Chrome}"
   CHROME_START_URL="${METAAI_URL:-${CHROME_START_URL:-https://www.meta.ai/}}"
@@ -424,14 +434,26 @@ main() {
     CHROME_FLAGS+=("--disable-extensions")
   fi
   if [[ "$CHROME_ENABLE_SYNC" != "1" ]]; then
-    CHROME_FLAGS+=("--disable-sync" "--disable-background-networking")
+    CHROME_FLAGS+=("--disable-sync")
+    # Never pass --disable-background-networking when extensions are enabled,
+    # otherwise Chrome Web Store installs and ExtensionInstallForcelist fail.
+    if [[ "$CHROME_DISABLE_EXTENSIONS" == "1" ]]; then
+      CHROME_FLAGS+=("--disable-background-networking")
+    fi
   fi
 
-  # Restore encrypted Chrome auth profile from Heroku Postgres BEFORE launching Chrome.
-  # If a full profile snapshot was restored, open CHROME_START_URL directly (no about:blank redirect).
-  # Otherwise fall back to about:blank when a remote/seed store exists so FastAPI restores cookies first.
+  # Restore encrypted Chrome auth profile + extension settings from Heroku Postgres BEFORE launching Chrome.
+  # If a sticky VPN country is configured/saved, launch on about:blank first so FastAPI reconnects
+  # Urban VPN to that exact country BEFORE opening Meta AI (prevents region-block on Heroku US/EU IP).
   CHROME_LAUNCH_URL="$CHROME_START_URL"
+  local profile_restored=0
   if restore_profile_before_chrome; then
+    profile_restored=1
+  fi
+  if has_sticky_vpn_before_chrome; then
+    echo "[entrypoint] Sticky VPN country detected; launching Chrome on about:blank until VPN reconnects."
+    CHROME_LAUNCH_URL="about:blank"
+  elif (( profile_restored == 1 )); then
     CHROME_LAUNCH_URL="$CHROME_START_URL"
   elif [[ -n "${DATABASE_URL:-}${POSTGRES_URL:-}${UPSTASH_REDIS_REST_URL:-}${SESSION_STORE_URL:-}${SESSION_BACKUP_ENC:-}${SESSION_SEED_JSON:-}${META_AI_COOKIES_JSON:-}" ]]; then
     CHROME_LAUNCH_URL="about:blank"
@@ -488,7 +510,11 @@ main() {
       tail -n 20 /tmp/chrome.log >&2 2>/dev/null || true
       stop_browser
       sleep 2
-      start_browser "$CHROME_START_URL"
+      if has_sticky_vpn_before_chrome; then
+        start_browser "about:blank"
+      else
+        start_browser "$CHROME_START_URL"
+      fi
       over_count=0
       last_restart="$SECONDS"
       continue
@@ -505,7 +531,11 @@ main() {
           stop_browser
           save_profile_best_effort
           sleep 1
-          start_browser "$CHROME_START_URL"
+          if has_sticky_vpn_before_chrome; then
+            start_browser "about:blank"
+          else
+            start_browser "$CHROME_START_URL"
+          fi
           over_count=0
           last_restart="$SECONDS"
         fi

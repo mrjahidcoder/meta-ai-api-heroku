@@ -7,6 +7,7 @@ Built on the exact same battle-tested browser-based architecture as `ai-studio-a
 - **Automatic Heroku Postgres Persistence:** Syncs encrypted Meta AI cookies (`datr`, `ecto_1_sess`, `abra_sess`, `rd_challenge`, etc.) every 15s + live encrypted Chrome auth profile snapshots so you stay logged in across daily Heroku restarts.
 - **Pure-Python CDP (Zero Playwright / Zero Node.js Overhead):** Drives Chrome directly over `127.0.0.1:9222`, with an automatic RAM watchdog (`MEMORY_LIMIT_MB=600`, `CHROME_JS_MAX_MB=256`, `CHROME_RENDERER_LIMIT=1`) and O(1) long-context DOM reading.
 - **Full Chat + Image Generation + Media Uploads:** Supports `instant` / `thinking` in-place mode switching, multi-conversation switching (`conversation_id` / `chat_url`), generated image extraction (`original`, `jpeg`, `webp`, `png` via Pillow), and **image, video, audio/voice note (auto-converted to MP4 via `ffmpeg`), and document** uploads (`/api/chat/start-media`, `/api/chat/upload/start`, `/api/chat/upload`, `/upload`).
+- **Chrome Extensions + Sticky Any-Country Urban VPN Persistence:** Chrome Web Store extensions work out of the box (`CHROME_DISABLE_EXTENSIONS=0`), Urban VPN is auto-installed via Chrome managed policy, and whichever country you connect inside noVNC (India, Singapore, UK, USA, Canada, etc.) is automatically saved to Heroku Postgres and reconnected on every daily Heroku dyno restart or Chrome restart until you switch countries.
 - **100% Drop-In Compatible with `whatsapp-ai-agent-heroku`:** Works directly with the **Meta AI API** provider tab (text + automatic WhatsApp photo generation + per-contact `conversation_id`).
 
 ---
@@ -20,9 +21,12 @@ Built on the exact same battle-tested browser-based architecture as `ai-studio-a
    - `VNC_PASS` — strongly recommended password to protect the noVNC Chrome desktop
    - `VNC_RESOLUTION` — `1024x600` (default) or `800x600` for lowest RAM
    - `VNC_FRAMERATE` — `5` (default)
-   - `MEMORY_LIMIT_MB` — `600` (512 MB Basic dyno) or `1700` (Standard-2X)
-3. Open `https://YOUR_APP.herokuapp.com/` → enter `VNC_PASS` → log into `https://www.meta.ai/` inside Chrome.
-4. Within 5–15 seconds your encrypted session & Chrome profile auto-save to Heroku Postgres (`GET /health` shows `"cookies_configured": true`).
+   - `MEMORY_LIMIT_MB` — `650` (512 MB Basic dyno with Urban VPN) or `1700` (Standard-2X)
+   - `CHROME_DISABLE_EXTENSIONS` — `0` (default; enables Chrome Web Store extensions & Urban VPN)
+   - `VPN_AUTO_RECONNECT` — `1` (default; automatically reconnects Urban VPN to whichever country you last connected in noVNC across Heroku restarts)
+   - `VPN_COUNTRY` — optional (leave blank to follow whichever country you pick in noVNC, or set e.g. `India` / `Singapore` / `United Kingdom`)
+3. Open `https://YOUR_APP.herokuapp.com/` → enter `VNC_PASS` → click the **Urban VPN** icon (pre-installed) and connect to **any country** you want → log into `https://www.meta.ai/` inside Chrome.
+4. Within 15–20 seconds your selected Urban VPN country + encrypted Meta AI session & Chrome profile auto-save to Heroku Postgres (`GET /health` shows `"cookies_configured": true` and `"vpn_sticky_country"`). After every Heroku dyno restart, Urban VPN automatically reconnects to that exact country before loading Meta AI.
 
 ---
 
@@ -48,6 +52,10 @@ Built on the exact same battle-tested browser-based architecture as `ai-studio-a
 | `GET` | `/api/session/export` | Yes | Export Meta AI cookies (`?encrypted=true` or `false`) |
 | `POST` | `/api/session/import` (`/cookies`) | Yes | Import encrypted `blob` or Cookie-Editor JSON array |
 | `POST` | `/api/session/save` | Yes | Trigger immediate encrypted save to Postgres |
+| `GET` | `/api/vpn/status` | Yes | View Urban VPN live status, exit IP, installed extensions, and saved sticky country (`?refresh=true`) |
+| `POST` | `/api/vpn/country` | Yes | Pin & connect any country (`{"country": "India"}` / `"Singapore"` / `"UK"` / etc.) |
+| `POST` | `/api/vpn/reconnect` | Yes | Force immediate Urban VPN reconnect to the saved sticky country |
+| `POST` | `/api/vpn/clear` | Yes | Clear saved sticky VPN country (stops auto-reconnect until you connect a country again) |
 
 ---
 

@@ -19,12 +19,13 @@ ENV DISPLAY=:0 \
     VNC_RESOLUTION="1024x600" \
     VNC_SHARED=0 \
     VNC_FRAMERATE=5 \
-    MEMORY_LIMIT_MB=600 \
+    MEMORY_LIMIT_MB=650 \
     CHROME_JS_MAX_MB=256 \
     CHROME_LOW_END_MODE=0 \
     CHROME_RENDERER_LIMIT=1 \
-    CHROME_DISABLE_EXTENSIONS=1 \
+    CHROME_DISABLE_EXTENSIONS=0 \
     CHROME_ENABLE_SYNC=0 \
+    VPN_AUTO_RECONNECT=1 \
     CHROME_START_URL="https://www.meta.ai/" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -78,6 +79,9 @@ RUN apt-get update && \
     fi && \
     command -v xclip >/dev/null && \
     command -v openbox >/dev/null && \
+    printf '7f9b2c4e6a1d4f8b9c3e5a7d1b2f4c6e\n' > /etc/machine-id && \
+    mkdir -p /var/lib/dbus && \
+    ln -sf /etc/machine-id /var/lib/dbus/machine-id && \
     useradd -m -u 1001 -s /bin/bash appuser
 
 COPY requirements.txt /app/requirements.txt
@@ -91,8 +95,11 @@ COPY app/ /app/
 
 RUN sed -i 's/\r$//' /entrypoint.sh /novnc-proxy.py && \
     chmod 0755 /entrypoint.sh /novnc-proxy.py && \
-    chmod -R a+rX /opt/novnc /etc/opt/chrome /app && \
-    python3 -m py_compile /novnc-proxy.py /app/session_store.py /app/profile_sync.py /app/media_utils.py /app/metaai_client.py /app/server.py && \
+    chown -R root:root /etc/opt/chrome/policies && \
+    chmod 0755 /etc/opt/chrome /etc/opt/chrome/policies /etc/opt/chrome/policies/managed /etc/opt/chrome/policies/recommended && \
+    chmod 0644 /etc/opt/chrome/policies/managed/*.json /etc/opt/chrome/policies/recommended/*.json && \
+    chmod -R a+rX /opt/novnc /app && \
+    python3 -m py_compile /novnc-proxy.py /app/session_store.py /app/profile_sync.py /app/vpn_manager.py /app/media_utils.py /app/metaai_client.py /app/server.py && \
     rm -rf /__pycache__ /app/__pycache__ && \
     python3 -c "from websockify.websocketproxy import ProxyRequestHandler, WebSocketProxy"
 

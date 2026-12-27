@@ -23,14 +23,22 @@ from session_store import (
 )
 
 PROFILE_META_FILENAME = ".restored_profile_meta.json"
-MAX_SINGLE_FILE_BYTES = 5 * 1024 * 1024
+MAX_SINGLE_FILE_BYTES = 10 * 1024 * 1024
+FORCELIST_EXTENSION_IDS = frozenset({"eppiocemhmnlbhjplcgkofciiegomcon"})
 MAX_DIR_BYTES = {
     "Default/Network": 6 * 1024 * 1024,
     "Default/Local Storage/leveldb": 4 * 1024 * 1024,
     "Default/Session Storage": 2 * 1024 * 1024,
     "Default/WebStorage": 2 * 1024 * 1024,
+    "Default/Local Extension Settings": 8 * 1024 * 1024,
+    "Default/Sync Extension Settings": 4 * 1024 * 1024,
+    "Default/Extension State": 4 * 1024 * 1024,
+    "Default/Extension Rules": 4 * 1024 * 1024,
+    "Default/Extension Scripts": 4 * 1024 * 1024,
+    "Default/IndexedDB": 6 * 1024 * 1024,
+    "Default/Extensions": 25 * 1024 * 1024,
 }
-MAX_ARCHIVE_COMPRESSED_BYTES = 12 * 1024 * 1024
+MAX_ARCHIVE_COMPRESSED_BYTES = 25 * 1024 * 1024
 
 ROOT_FILES = (
     "Local State",
@@ -89,6 +97,72 @@ def _get_session_key() -> str:
 
 def get_profile_key(session_key: Optional[str] = None) -> str:
     return f"{session_key or _get_session_key()}:profile"
+
+
+def get_profile_meta_key(session_key: Optional[str] = None) -> str:
+    return f"{get_profile_key(session_key)}:meta"
+
+
+def _is_extension_id(name: str) -> bool:
+    return len(name) == 32 and all("a" <= ch <= "p" for ch in name)
+
+
+def list_installed_extensions(profile_dir: Path) -> List[Dict[str, Any]]:
+    """Inspect Chrome Default/Extensions on disk and return metadata for installed extensions."""
+    ext_root = profile_dir / "Default" / "Extensions"
+    if not ext_root.is_dir():
+        return []
+    found: List[Dict[str, Any]] = []
+    for ext_dir in sorted(ext_root.iterdir()):
+        if not ext_dir.is_dir() or not _is_extension_id(ext_dir.name):
+            continue
+        ver_dirs = sorted(
+            (d for d in ext_dir.iterdir() if d.is_dir() and (d / "manifest.json").is_file()),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        if not ver_dirs:
+            continue
+        ver_dir = ver_dirs[0]
+        manifest_path = ver_dir / "manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            manifest = {}
+        action = manifest.get("action") or manifest.get("browser_action") or {}
+        popup = str(action.get("default_popup") or "").strip().lstrip("/")
+        perms = set(str(p) for p in (manifest.get("permissions") or []))
+        name = str(manifest.get("name") or ext_dir.name)
+        if name.startswith("__MSG_"):
+            loc_en = ver_dir / "_locales" / "en" / "messages.json"
+            if loc_en.is_file():
+                try:
+                    msgs = json.loads(loc_en.read_text(encoding="utf-8", errors="ignore"))
+                    msg_key = name[6:-2] if name.endswith("__") else name
+                    resolved = (msgs.get(msg_key) or {}).get("message")
+                    if isinstance(resolved, str) and resolved.strip():
+                        name = resolved.strip()
+                except Exception:
+                    pass
+        found.append({
+            "id": ext_dir.name,
+            "name": name,
+            "version": str(manifest.get("version") or ver_dir.name),
+            "default_popup": popup,
+            "has_proxy": "proxy" in perms,
+            "force_installed": ext_dir.name in FORCELIST_EXTENSION_IDS,
+        })
+    return found
+
+
+def has_extension_settings(profile_dir: Path) -> bool:
+    for rel in ("Default/Local Extension Settings", "Default/Sync Extension Settings"):
+        d = profile_dir / rel
+        if d.is_dir():
+            for child in d.iterdir():
+                if child.is_dir() and any(child.iterdir()):
+                    return True
+    return False
 
 
 def _get_database_url() -> str:
@@ -216,9 +290,21 @@ def _collect_allowlisted_files(profile_dir: Path) -> List[Tuple[Path, str]]:
         if not base_dir.is_dir():
             continue
         used = 0
-        for root, _, files in os.walk(base_dir):
+        for root, dirs, files in os.walk(base_dir):
+            root_path = Path(root)
+            if rel_dir == "Default/IndexedDB" and root_path == base_dir:
+                # Only persist extension IndexedDB databases (skip large website caches like Meta AI).
+                dirs[:] = [d for d in sorted(dirs) if d.startswith("chrome-extension_")]
+            elif rel_dir == "Default/Extensions" and root_path == base_dir:
+                # Force-installed extensions (e.g. Urban VPN) are reinstalled automatically by Chrome policy;
+                # skip their multi-MB binaries in Postgres while still preserving all manually installed extensions.
+                dirs[:] = [d for d in sorted(dirs) if d not in FORCELIST_EXTENSION_IDS]
+            else:
+                dirs.sort()
             for fname in sorted(files):
-                src = Path(root) / fname
+                if rel_dir == "Default/Extensions" and fname.endswith(".map"):
+                    continue
+                src = root_path / fname
                 if src.is_symlink() or _should_skip_file(src):
                     continue
                 try:
@@ -354,18 +440,61 @@ def save_profile_to_postgres(profile_dir: Path, live: bool = False) -> Dict[str,
     if not db_url or fernet is None:
         return {"saved": False, "reason": "postgres_or_secret_not_configured"}
     has_auth, meta_cookie_rows = has_meta_auth_cookies_in_sqlite(profile_dir)
-    if not has_auth:
+    installed_exts = list_installed_extensions(profile_dir)
+    has_exts = bool(installed_exts) or has_extension_settings(profile_dir)
+    if not has_auth and not has_exts:
         return {
             "saved": False,
             "reason": "no_meta_auth_cookies_in_profile",
             "meta_cookie_rows": meta_cookie_rows,
         }
+    pkey = get_profile_key()
+    mkey = get_profile_meta_key()
+    if not has_auth:
+        # Protect an existing authenticated Meta AI profile from being overwritten by a logged-out profile,
+        # while still allowing initial extension/VPN settings to persist BEFORE the user logs into Meta AI.
+        with _pg_connect(db_url) as conn:
+            _pg_ensure_table(conn)
+            meta_row = conn.execute(
+                "SELECT blob FROM metaai_sessions WHERE session_key = %s",
+                (mkey,),
+            ).fetchone()
+            if meta_row and isinstance(meta_row[0], str):
+                try:
+                    meta_info = json.loads(meta_row[0])
+                    if isinstance(meta_info, dict) and meta_info.get("has_auth"):
+                        return {
+                            "saved": False,
+                            "reason": "preserving_existing_auth_profile",
+                            "meta_cookie_rows": meta_cookie_rows,
+                        }
+                except Exception:
+                    pass
+            else:
+                legacy_row = conn.execute(
+                    "SELECT cookie_count FROM metaai_sessions WHERE session_key = %s",
+                    (pkey,),
+                ).fetchone()
+                if legacy_row and int(legacy_row[0] or 0) > 0:
+                    return {
+                        "saved": False,
+                        "reason": "preserving_existing_auth_profile",
+                        "meta_cookie_rows": meta_cookie_rows,
+                    }
+
     raw_gz, file_count = build_profile_archive(profile_dir, live=live)
     if not raw_gz or file_count == 0:
         return {"saved": False, "reason": "empty_profile_archive"}
     blob = fernet.encrypt(raw_gz).decode("ascii")
     now = time.time()
-    pkey = get_profile_key()
+    meta_blob = json.dumps(
+        {
+            "has_auth": bool(has_auth),
+            "extension_ids": [e["id"] for e in installed_exts],
+            "updated_at": now,
+        },
+        separators=(",", ":"),
+    )
     with _pg_connect(db_url) as conn:
         _pg_ensure_table(conn)
         conn.execute(
@@ -379,12 +508,25 @@ def save_profile_to_postgres(profile_dir: Path, live: bool = False) -> Dict[str,
             """,
             (pkey, blob, file_count, now),
         )
+        conn.execute(
+            """
+            INSERT INTO metaai_sessions (session_key, blob, cookie_count, updated_at)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (session_key) DO UPDATE SET
+                blob = EXCLUDED.blob,
+                cookie_count = EXCLUDED.cookie_count,
+                updated_at = EXCLUDED.updated_at
+            """,
+            (mkey, meta_blob, len(installed_exts), now),
+        )
     return {
         "saved": True,
         "profile_key": pkey,
         "file_count": file_count,
         "archive_bytes": len(raw_gz),
         "meta_cookie_rows": meta_cookie_rows,
+        "has_auth": bool(has_auth),
+        "extension_count": len(installed_exts),
         "updated_at": now,
     }
 

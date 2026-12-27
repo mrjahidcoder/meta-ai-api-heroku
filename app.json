@@ -54,8 +54,23 @@
       "required": false
     },
     "MEMORY_LIMIT_MB": {
-      "description": "Auto-restart Chrome if dyno RSS+swap hits this MB (600 for 512 MB Basic dyno, 1700 for Standard-2X, 0 to disable).",
-      "value": "600",
+      "description": "Auto-restart Chrome if dyno RSS+swap hits this MB (650 for 512 MB Basic dyno with Urban VPN, 1700 for Standard-2X, 0 to disable).",
+      "value": "650",
+      "required": false
+    },
+    "CHROME_DISABLE_EXTENSIONS": {
+      "description": "Set '0' (default) to enable Chrome Web Store extensions & auto-installed Urban VPN; set '1' to disable extensions.",
+      "value": "0",
+      "required": false
+    },
+    "VPN_AUTO_RECONNECT": {
+      "description": "Set '1' (default) to automatically remember whichever Urban VPN country you connect in noVNC and reconnect to it after Heroku dyno/Chrome restarts.",
+      "value": "1",
+      "required": false
+    },
+    "VPN_COUNTRY": {
+      "description": "Optional: leave blank (recommended) to automatically follow whichever country you select in Urban VPN via noVNC; or set a fixed country name/code (e.g. 'India', 'Singapore', 'United Kingdom', 'USA').",
+      "value": "",
       "required": false
     },
     "CHROME_JS_MAX_MB": {

@@ -59,14 +59,16 @@ from session_store import (
     has_meta_auth_cookies,
     parse_cookie_header_string,
 )
+from vpn_manager import UrbanVPNManager
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 NOVNC_BACKEND = os.getenv("NOVNC_BACKEND", "http://127.0.0.1:6080").rstrip("/")
 CDP_URL = os.getenv("CDP_URL", "http://127.0.0.1:9222").strip()
 CHROME_PROFILE_DIR = Path(os.getenv("CHROME_PROFILE_DIR", "/tmp/chrome-profile"))
 SESSION_SYNC_INTERVAL_SEC = max(10, int(os.getenv("SESSION_SYNC_INTERVAL_SEC", "15") or "15"))
 PROFILE_SYNC_INTERVAL_SEC = max(60, int(os.getenv("PROFILE_SYNC_INTERVAL_SEC", "180") or "180"))
+VPN_CHECK_INTERVAL_SEC = max(10, int(os.getenv("VPN_CHECK_INTERVAL_SEC", "20") or "20"))
 DEFAULT_META_MODE = normalize_mode(os.getenv("META_AI_DEFAULT_MODE", "instant"), default="instant")
 _RAW_SYNC_DEADLINE = int(os.getenv("SYNC_CHAT_DEADLINE_SEC", "26") or "26")
 SYNC_CHAT_DEADLINE_SEC = _RAW_SYNC_DEADLINE if _RAW_SYNC_DEADLINE > 0 else None
@@ -170,6 +172,7 @@ _client_lock = threading.Lock()
 _client: Optional[MetaAICDPClient] = None
 _http_client: Optional[httpx.AsyncClient] = None
 _session_store = SessionStore()
+_vpn_manager = UrbanVPNManager(cdp_url=CDP_URL, profile_dir=CHROME_PROFILE_DIR)
 _sync_task: Optional[asyncio.Task] = None
 _restore_settled = False
 _last_browser_ws = ""
@@ -373,6 +376,46 @@ async def _probe_cdp_tabs() -> List[Dict[str, str]]:
             ]
     except Exception:
         return []
+
+
+async def _probe_browser_ws() -> str:
+    try:
+        async with httpx.AsyncClient(timeout=1.5) as probe:
+            r = await probe.get(f"{CDP_URL}/json/version")
+            if r.status_code == 200:
+                return str(r.json().get("webSocketDebuggerUrl") or "")
+    except Exception:
+        return ""
+    return ""
+
+
+def _mark_profile_dirty() -> None:
+    global _profile_dirty
+    _profile_dirty = True
+
+
+def _reload_meta_ai_if_attached() -> None:
+    try:
+        client = _get_or_create_client(navigate_if_blank=True)
+        client.ensure_page_loaded(timeout=30.0)
+    except Exception:
+        pass
+
+
+def _vpn_boot_connect() -> Dict[str, Any]:
+    if not _vpn_manager.has_sticky_target():
+        return {"skipped": True, "reason": "no_sticky_country"}
+    return _vpn_manager.ensure_connected_on_boot()
+
+
+def _vpn_periodic_check(chrome_restarted: bool = False) -> Dict[str, Any]:
+    res = _vpn_manager.periodic_tick(
+        chrome_restarted=chrome_restarted,
+        on_state_saved=_mark_profile_dirty,
+    )
+    if chrome_restarted and res.get("connected"):
+        _reload_meta_ai_if_attached()
+    return res
 
 
 def _cleanup_temp_dir(tmp_dir: Optional[str]) -> None:
@@ -811,8 +854,25 @@ def _import_session(cookies: Optional[List[Dict[str, Any]]], blob: Optional[str]
 
 
 async def _session_sync_loop() -> None:
-    global _post_chat_save_due, _last_post_chat_save_at, _last_profile_save_at
+    global _post_chat_save_due, _last_post_chat_save_at, _last_profile_save_at, _last_browser_ws
     loop = asyncio.get_running_loop()
+
+    # Wait briefly for Chrome CDP to be listening before boot VPN reconnect & session restore.
+    for _ in range(15):
+        ws_now = await _probe_browser_ws()
+        if ws_now:
+            _last_browser_ws = ws_now
+            break
+        await asyncio.sleep(0.5)
+
+    # 1. If a sticky VPN country is saved (from noVNC or VPN_COUNTRY), reconnect Urban VPN
+    #    BEFORE restoring/navigating to Meta AI so Meta AI never hits Heroku's raw US/EU IP.
+    if _vpn_manager.has_sticky_target():
+        try:
+            await loop.run_in_executor(_executor, _vpn_boot_connect)
+        except Exception as exc:
+            print(f"[vpn] Boot reconnect failed: {exc}", file=sys.stderr, flush=True)
+
     if _has_any_session_source():
         retry_delays = (0.5, 1.5, 2.5, 3.5, 5.0)
         restored = False
@@ -832,19 +892,44 @@ async def _session_sync_loop() -> None:
             await loop.run_in_executor(_executor, _ensure_page_loaded_best_effort)
 
     next_periodic = time.monotonic() + 5.0
+    next_vpn_check = time.monotonic() + 8.0
     while True:
         await asyncio.sleep(1.0)
         if _is_worker_busy():
             continue
         now = time.monotonic()
+
+        # Detect Chrome crash or RAM-watchdog restart BEFORE navigating/saving cookies,
+        # so Urban VPN reconnects to the sticky country first.
+        chrome_restarted = False
+        if now >= next_periodic or now >= next_vpn_check:
+            ws_now = await _probe_browser_ws()
+            if ws_now and _last_browser_ws and ws_now != _last_browser_ws:
+                chrome_restarted = True
+                _last_browser_ws = ws_now
+                print("[vpn] Detected Chrome restart; reconnecting sticky VPN before session sync.", file=sys.stderr, flush=True)
+                try:
+                    await loop.run_in_executor(_executor, _vpn_periodic_check, True)
+                except Exception as exc:
+                    print(f"[vpn] Post-restart reconnect failed: {exc}", file=sys.stderr, flush=True)
+                next_vpn_check = time.monotonic() + VPN_CHECK_INTERVAL_SEC
+
+        if not chrome_restarted and now >= next_vpn_check:
+            try:
+                await loop.run_in_executor(_executor, _vpn_periodic_check, False)
+            except Exception as exc:
+                print(f"[vpn] Periodic check failed: {exc}", file=sys.stderr, flush=True)
+            next_vpn_check = time.monotonic() + VPN_CHECK_INTERVAL_SEC
+
         logged_in_now = _get_cached_auth_state().get("cookies_configured", False)
         interval = SESSION_SYNC_INTERVAL_SEC if logged_in_now else 5.0
         post_chat = _post_chat_save_due and (now - _last_post_chat_save_at >= 5.0)
+        profile_min_gap = 15.0 if _last_profile_save_at == 0.0 else float(PROFILE_SYNC_INTERVAL_SEC)
         profile_due = (
             _session_store.remote_backend == "postgres"
             and _restore_settled
             and _profile_dirty
-            and (now - _last_profile_save_at >= PROFILE_SYNC_INTERVAL_SEC)
+            and (now - _last_profile_save_at >= profile_min_gap)
         )
         if not post_chat and not profile_due and now < next_periodic:
             continue
@@ -860,7 +945,7 @@ async def _session_sync_loop() -> None:
                 await loop.run_in_executor(_executor, _save_session_sync, False, True)
                 next_periodic = time.monotonic() + interval
             if _session_store.remote_backend == "postgres" and _profile_dirty and (
-                time.monotonic() - _last_profile_save_at >= PROFILE_SYNC_INTERVAL_SEC
+                time.monotonic() - _last_profile_save_at >= profile_min_gap
             ):
                 _last_profile_save_at = time.monotonic()
                 _trigger_profile_snapshot_background()
@@ -945,6 +1030,12 @@ class SessionImportRequest(BaseModel):
     reload: bool = True
 
 
+class VPNCountryRequest(BaseModel):
+    country: str = Field(..., min_length=2, description="Any Urban VPN country name or ISO-2 code (e.g. 'India', 'Singapore', 'United Kingdom', 'USA').")
+    connect_now: bool = True
+    reload_meta_ai: bool = True
+
+
 KNOWN_MODES = ["instant", "thinking"]
 
 
@@ -988,6 +1079,7 @@ async def health():
         "default_mode": DEFAULT_META_MODE,
         "media_upload_supported": True,
         "ffmpeg_available": is_ffmpeg_available(),
+        **_vpn_manager.health_summary(),
     }
 
 
@@ -1152,6 +1244,55 @@ def import_cookies_compat(
 def session_save(force: bool = True, _=Depends(verify_api_key)):
     try:
         return _executor.submit(_save_session_sync, force).result(timeout=20)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/vpn/status")
+def vpn_status(refresh: bool = False, _=Depends(verify_api_key)):
+    try:
+        if refresh and not _is_worker_busy():
+            return _executor.submit(_vpn_manager.status_payload, True).result(timeout=25)
+        return _vpn_manager.status_payload(refresh_live=False)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/vpn/country")
+def vpn_set_country(req: VPNCountryRequest, _=Depends(verify_api_key)):
+    def _do():
+        res = _vpn_manager.set_sticky_country(req.country, connect_now=req.connect_now)
+        _mark_profile_dirty()
+        if req.connect_now and req.reload_meta_ai and (res.get("reconnect") or {}).get("connected"):
+            _reload_meta_ai_if_attached()
+        return res
+
+    try:
+        return _executor.submit(_do).result(timeout=65)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/vpn/reconnect")
+def vpn_reconnect(reload_meta_ai: bool = True, _=Depends(verify_api_key)):
+    def _do():
+        res = _vpn_manager.ensure_connected_on_boot()
+        if reload_meta_ai and res.get("connected"):
+            _reload_meta_ai_if_attached()
+        return res
+
+    try:
+        return _executor.submit(_do).result(timeout=65)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/vpn/clear")
+def vpn_clear(_=Depends(verify_api_key)):
+    try:
+        return _vpn_manager.clear_sticky()
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
