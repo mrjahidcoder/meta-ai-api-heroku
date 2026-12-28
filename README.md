@@ -1,8 +1,8 @@
 # Meta AI Chrome noVNC API — Heroku-Ready Browser Server
 
-[![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://dashboard.heroku.com/new?template=https://github.com/mrjahidcoder/meta-ai-api-heroku/tree/headless) - Headless [Europe]
+[![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://dashboard.heroku.com/new?template=https://github.com/mrjahidcoder/meta-ai-api-heroku/tree/headless) - Headless
 
-[![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://dashboard.heroku.com/new?template=https://github.com/mrjahidcoder/meta-ai-api-heroku/tree/noVNC) - noVNC [Europe]
+[![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://dashboard.heroku.com/new?template=https://github.com/mrjahidcoder/meta-ai-api-heroku/tree/noVNC) - noVNC
 
 Ultra low-RAM **Google Chrome + Xtigervnc + Openbox + noVNC + pure-Python FastAPI CDP API** for [Meta AI](https://www.meta.ai/) with automatic Heroku Postgres Fernet-encrypted cookie & Chrome profile persistence.
 
