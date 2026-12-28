@@ -61,7 +61,7 @@ from session_store import (
 )
 from vpn_manager import UrbanVPNManager
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 NOVNC_BACKEND = os.getenv("NOVNC_BACKEND", "http://127.0.0.1:6080").rstrip("/")
 CDP_URL = os.getenv("CDP_URL", "http://127.0.0.1:9222").strip()
@@ -769,7 +769,7 @@ def _session_status_payload() -> Dict[str, Any]:
 
 def _save_session_sync(force: bool = False, allow_restore_on_browser_restart: bool = True) -> Dict[str, Any]:
     global _last_browser_ws, _restore_settled, _profile_dirty
-    client = _get_or_create_client(navigate_if_blank=True)
+    client = _get_or_create_client(navigate_if_blank=not _vpn_manager.needs_reconnect())
     ws_now = client.browser_ws_url()
     cookies = client.export_cookies()
     browser_restarted = bool(ws_now and _last_browser_ws and ws_now != _last_browser_ws)
@@ -905,21 +905,20 @@ async def _session_sync_loop() -> None:
         now = time.monotonic()
 
         # Detect Chrome exit/restart (e.g. closing the last tab, crash, or RAM watchdog)
-        # within 2 seconds so Urban VPN reconnects to the sticky country immediately.
+        # EVERY 1 second so Urban VPN reconnects to the sticky country before anything navigates to Meta AI.
         chrome_restarted = False
-        if now >= next_vpn_check or now >= next_periodic:
-            ws_now = await _probe_browser_ws()
-            if ws_now and _last_browser_ws and ws_now != _last_browser_ws:
-                chrome_restarted = True
-                _last_browser_ws = ws_now
-                print("[vpn] Detected Chrome restart; reconnecting sticky VPN before session sync.", file=sys.stderr, flush=True)
-                try:
-                    await loop.run_in_executor(_executor, _vpn_periodic_check, True)
-                except Exception as exc:
-                    print(f"[vpn] Post-restart reconnect failed: {exc}", file=sys.stderr, flush=True)
-                next_vpn_check = time.monotonic() + VPN_CHECK_INTERVAL_SEC
-            elif ws_now and not _last_browser_ws:
-                _last_browser_ws = ws_now
+        ws_now = await _probe_browser_ws()
+        if ws_now and _last_browser_ws and ws_now != _last_browser_ws:
+            chrome_restarted = True
+            _last_browser_ws = ws_now
+            print("[vpn] Detected Chrome restart; reconnecting sticky VPN before session sync.", file=sys.stderr, flush=True)
+            try:
+                await loop.run_in_executor(_executor, _vpn_periodic_check, True)
+            except Exception as exc:
+                print(f"[vpn] Post-restart reconnect failed: {exc}", file=sys.stderr, flush=True)
+            next_vpn_check = time.monotonic() + VPN_CHECK_INTERVAL_SEC
+        elif ws_now and not _last_browser_ws:
+            _last_browser_ws = ws_now
 
         if not chrome_restarted and now >= next_vpn_check:
             try:

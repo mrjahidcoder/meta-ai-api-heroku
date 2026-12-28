@@ -679,6 +679,7 @@ _POPUP_INSPECT_JS = r"""
         play_rect = { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
     }
 
+    const hasChromeProxy = Boolean(typeof chrome !== 'undefined' && chrome.proxy && chrome.proxy.settings);
     const is_playing = Boolean(
         (playBtn && playBtn.classList.contains('play-button--playing')) ||
         (connCircle && isVis(connCircle))
@@ -692,7 +693,9 @@ _POPUP_INSPECT_JS = r"""
         proxy_active,
         proxy_mode,
         urban_connection,
-        connected_any: Boolean(is_playing || proxy_active || urban_connection === "CONNECTED"),
+        // Never trust stale LOCATION_PROCESSOR_STATE === "CONNECTED" on disk right after Chrome restart:
+        // when chrome.proxy API is present, ONLY actual active proxy_active counts as connected!
+        connected_any: hasChromeProxy ? Boolean(proxy_active) : Boolean(is_playing),
         has_location_view: Boolean(locView && isVis(locView)),
         has_search_input: Boolean(searchInput && isVis(searchInput)),
         location_name: (locNameEl ? (locNameEl.innerText || locNameEl.textContent || '').trim() : '') || storage_loc_name,
@@ -1132,7 +1135,9 @@ class UrbanVPNManager:
             result["current_ip"] = exit_ip
             result["current_country"] = cname
             result["current_country_code"] = ccode
-            result["connected"] = bool(proxy_active or urban_conn == "CONNECTED")
+            # Strictly require live chrome.proxy active; stale LOCATION_PROCESSOR_STATE on disk
+            # can still say "CONNECTED" for 1-3s after Chrome restarts even though proxy is "direct".
+            result["connected"] = bool(proxy_active)
         else:
             # Service worker asleep — fall back to Chrome Preferences proxy indicator.
             pref_active, _ = self._read_preferences_proxy_mode()
@@ -1232,7 +1237,8 @@ class UrbanVPNManager:
         country_name: str,
         country_code: str = "",
         *,
-        timeout: float = 48.0,
+        timeout: float = 55.0,
+        force_reconnect: bool = False,
     ) -> Dict[str, Any]:
         """Open Urban VPN popup via CDP, select ANY target country, connect, verify proxy + IP, and close popup."""
         cname, ccode = normalize_country(country_name, country_code)
@@ -1255,26 +1261,29 @@ class UrbanVPNManager:
             self._consecutive_failures += 1
             return res
 
-        # Fast check: already connected to the target country?
-        pre = self.inspect_live_state(check_ip=True)
-        if (
-            pre.get("connected")
-            and _countries_match(pre.get("current_country", ""), pre.get("current_country_code", ""), target_label, ccode)
-            and (not self._host_ip or not pre.get("current_ip") or pre.get("current_ip") != self._host_ip)
-        ):
-            steps.append("already_connected_to_target")
-            res = {
-                "ok": True,
-                "connected": True,
-                "already_connected": True,
-                "country": pre.get("current_country") or target_label,
-                "country_code": pre.get("current_country_code") or ccode,
-                "ip": pre.get("current_ip", ""),
-                "steps": steps,
-            }
-            self._last_reconnect_result = res
-            self._consecutive_failures = 0
-            return res
+        # Fast check: already genuinely connected (live proxy_active + verified non-host IP).
+        # Skipped on boot/restart (force_reconnect=True) so stale storage can never bypass reconnecting.
+        if not force_reconnect:
+            pre = self.inspect_live_state(check_ip=True)
+            if (
+                pre.get("proxy_active")
+                and bool(pre.get("current_ip"))
+                and _countries_match(pre.get("current_country", ""), pre.get("current_country_code", ""), target_label, ccode)
+                and (not self._host_ip or pre.get("current_ip") != self._host_ip)
+            ):
+                steps.append("already_connected_to_target")
+                res = {
+                    "ok": True,
+                    "connected": True,
+                    "already_connected": True,
+                    "country": pre.get("current_country") or target_label,
+                    "country_code": pre.get("current_country_code") or ccode,
+                    "ip": pre.get("current_ip", ""),
+                    "steps": steps,
+                }
+                self._last_reconnect_result = res
+                self._consecutive_failures = 0
+                return res
 
         bws = self._browser_ws_url()
         if not bws:
@@ -1343,11 +1352,12 @@ class UrbanVPNManager:
                         continue
                 time.sleep(0.5)
 
-            # Give Urban VPN's chrome.runtime.onStartup handler a moment to finish settling
-            time.sleep(1.2)
+            # Give Urban VPN's chrome.runtime.onStartup handler enough time to finish resetting
+            # stale state after Chrome restarts before clicking Play.
+            time.sleep(2.2 if force_reconnect else 1.2)
 
             connected_ok = False
-            for attempt in range(1, 3):
+            for attempt in range(1, 4):
                 last_ui = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
                 cur_loc_name = str(last_ui.get("location_name") or "").strip()
                 cur_loc_code = str(last_ui.get("storage_loc_code") or "").strip()
@@ -1428,15 +1438,15 @@ class UrbanVPNManager:
                         except Exception as me:
                             steps.append(f"a{attempt}:play_mouse_err:{me}")
 
-                # 4. Wait until Urban VPN finishes connecting — verify via BOTH chrome.proxy.settings
-                #    AND popup DOM, plus a 2.5s stability check so first-click bounces are retried.
+                # 4. Wait until Urban VPN finishes connecting — verify via live chrome.proxy.settings,
+                #    plus a 3.0s stability check so first-click bounces or onStartup resets are retried.
                 conn_deadline = min(started + timeout, time.monotonic() + 20.0)
                 attempt_connected = False
                 while time.monotonic() < conn_deadline:
                     st = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
                     last_ui = st
                     if st.get("connected_any"):
-                        time.sleep(2.5)
+                        time.sleep(3.0)
                         st2 = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
                         last_ui = st2
                         if st2.get("connected_any"):
@@ -1458,7 +1468,7 @@ class UrbanVPNManager:
                 if attempt_connected:
                     connected_ok = True
                     break
-                if attempt < 2 and time.monotonic() < started + timeout - 5.0:
+                if attempt < 3 and time.monotonic() < started + timeout - 5.0:
                     time.sleep(1.2)
 
             # 5. Verify live proxy + exit IP via extension service worker
@@ -1539,6 +1549,12 @@ class UrbanVPNManager:
                 self._close_urban_onboarding_tabs(browser_cdp)
                 browser_cdp.close()
 
+    def needs_reconnect(self) -> bool:
+        if not self.has_sticky_target():
+            return False
+        with self._lock:
+            return not bool(self._live.get("proxy_active"))
+
     def ensure_connected_on_boot(self) -> Dict[str, Any]:
         """Run on dyno startup / Chrome restart: immediately reconnect to saved sticky country."""
         if not self.has_sticky_target():
@@ -1546,12 +1562,14 @@ class UrbanVPNManager:
         with self._lock:
             target_country = str(self._state.get("target_country") or "")
             target_code = str(self._state.get("target_country_code") or "")
+            self._live["connected"] = False
+            self._live["proxy_active"] = False
         print(
             f"[vpn] Boot/restart detected — reconnecting Urban VPN to sticky country: {target_country} ({target_code or '?'}).",
             file=sys.stderr,
             flush=True,
         )
-        return self.connect_to_country(target_country, target_code, timeout=45.0)
+        return self.connect_to_country(target_country, target_code, timeout=55.0, force_reconnect=True)
 
     def periodic_tick(
         self,
