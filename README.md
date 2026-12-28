@@ -1,6 +1,8 @@
-[![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://dashboard.heroku.com/new?template=https://github.com/mrjahidcoder/meta-ai-api-heroku/tree/headless) - Headless [Europe]
+# Meta AI Chrome noVNC API — Urban VPN [India]
 
-[![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://dashboard.heroku.com/new?template=https://github.com/mrjahidcoder/meta-ai-api-heroku/tree/noVNC) - noVNC [Europe]
+[![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://dashboard.heroku.com/new?template=https://github.com/mrjahidcoder/meta-ai-api-heroku/tree/headless) - Headless
+
+[![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://dashboard.heroku.com/new?template=https://github.com/mrjahidcoder/meta-ai-api-heroku/tree/noVNC) - noVNC
 
 
 Unofficial Python SDK and **Heroku-ready async REST API server** for Meta AI — multi-turn chat (`instant` + `thinking` modes), multi-contact conversation switching, image generation & proxying, and runtime cookie updates without redeploying.
