@@ -43,6 +43,21 @@
       "value": "120",
       "required": false
     },
+    "VPN_COUNTRY": {
+      "description": "Default Urban VPN country (e.g. 'India', 'Singapore', 'United Kingdom', 'USA', or 'off' to disable). Can be changed anytime at / or via POST /api/vpn/country (persisted in PostgreSQL across Heroku restarts).",
+      "value": "India",
+      "required": false
+    },
+    "VPN_AUTO_RECONNECT": {
+      "description": "Set to 1 to automatically reconnect Urban VPN if disconnected or after browser restarts.",
+      "value": "1",
+      "required": false
+    },
+    "VPN_CONNECT_ON_BOOT": {
+      "description": "Set to 1 to connect Urban VPN automatically right when the Heroku dyno boots.",
+      "value": "1",
+      "required": false
+    },
     "DATA_DIR": {
       "description": "Writable ephemeral directory on Heroku (runtime cookie updates are persisted in PostgreSQL via DATABASE_URL).",
       "value": "/tmp/metaai-data"

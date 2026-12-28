@@ -12,9 +12,12 @@ DOM selectors:
 """
 from __future__ import annotations
 
+import os
 import re
+import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .exceptions import (
@@ -33,6 +36,14 @@ from .utils import (
     logger,
     normalize_playwright_cookie,
     parse_cookie_records,
+)
+from .vpn_manager import (
+    URBAN_VPN_EXT_ID,
+    clear_stale_proxy_prefs,
+    connect_urban_vpn_on_context,
+    inspect_urban_vpn_on_context,
+    normalize_country,
+    resolve_extension_dir,
 )
 
 try:
@@ -348,6 +359,9 @@ class PlaywrightBackend:
         session_name: str = "metaai",
         user_agent: str = DEFAULT_UA,
         cookie_records: Optional[List[Dict[str, Any]]] = None,
+        vpn_config: Optional[Dict[str, Any]] = None,
+        vpn_extension_dir: Optional[str] = None,
+        vpn_profile_dir: Optional[str] = None,
     ):
         parsed_map, parsed_records = parse_cookie_records(cookies)
         self.cookies = parsed_map
@@ -359,13 +373,24 @@ class PlaywrightBackend:
         self.headed = headed
         self.session_name = session_name
         self.user_agent = user_agent
+        self.vpn_config: Dict[str, Any] = dict(vpn_config or {})
+        self.vpn_extension_dir = vpn_extension_dir
+        self.vpn_profile_dir = vpn_profile_dir
         self._playwright = None
         self._browser: Optional[Browser] = None
         self._context: Optional[BrowserContext] = None
         self._page: Optional[Page] = None
         self._ready = False
+        self._vpn_context_alive = False
+        self._vpn_status: Dict[str, Any] = {}
         self._current_mode: Optional[str] = None
         self._just_opened_home = False
+
+    def _vpn_enabled(self) -> bool:
+        return bool(self.vpn_config.get("enabled") and str(self.vpn_config.get("country") or "").strip())
+
+    def get_vpn_status(self) -> Dict[str, Any]:
+        return dict(self._vpn_status)
 
     def _check_installed(self) -> None:
         if sync_playwright is None:
@@ -386,14 +411,22 @@ class PlaywrightBackend:
                 out.append(rec)
         return out
 
-    def is_alive(self) -> bool:
-        """Return True if the Playwright browser & page are still open and healthy."""
-        if not self._ready or self._browser is None or self._page is None:
+    def is_context_alive(self) -> bool:
+        """Return True if the Playwright browser context & page are alive (even before Meta AI loads)."""
+        if self._context is None or self._page is None:
             return False
         try:
-            return bool(self._browser.is_connected()) and not self._page.is_closed()
+            if self._browser is not None and not self._browser.is_connected():
+                return False
+            return not self._page.is_closed()
         except Exception:
             return False
+
+    def is_alive(self) -> bool:
+        """Return True if the Playwright browser & Meta AI page are open and healthy."""
+        if not self._ready:
+            return False
+        return self.is_context_alive()
 
     def capture_debug_state(self, *, take_screenshot: bool = False) -> Dict[str, Any]:
         """Inspect current page state (and optional PNG bytes) for diagnostics."""
@@ -429,38 +462,230 @@ class PlaywrightBackend:
                 info["screenshot_error"] = str(exc)
         return info
 
-    def setup(self, on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None) -> None:
-        """Start Chromium, inject cookies, and load https://www.meta.ai/."""
+    def _launch_context(self) -> None:
+        self._playwright = sync_playwright().start()
+        base_args = [
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-default-apps",
+            "--disable-sync",
+            "--disable-blink-features=AutomationControlled",
+            "--mute-audio",
+            "--no-first-run",
+            "--renderer-process-limit=1",
+            "--js-flags=--max-old-space-size=256",
+        ]
+
+        if self._vpn_enabled():
+            ext_dir = (
+                Path(self.vpn_extension_dir)
+                if self.vpn_extension_dir
+                else resolve_extension_dir()
+            )
+            profile_dir = Path(
+                self.vpn_profile_dir
+                or os.getenv("VPN_PROFILE_DIR")
+                or os.path.join(
+                    os.getenv("DATA_DIR") or tempfile.gettempdir(),
+                    "chrome-vpn-profile",
+                )
+            )
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            clear_stale_proxy_prefs(profile_dir)
+
+            ext_args = base_args + [
+                f"--disable-extensions-except={ext_dir}",
+                f"--load-extension={ext_dir}",
+            ]
+            # Playwright >= 1.49 requires channel="chromium" so Chromium runs full --headless=new
+            # (chromium_headless_shell cannot load MV3 extensions).
+            launch_kwargs: Dict[str, Any] = {
+                "user_data_dir": str(profile_dir),
+                "headless": not self.headed,
+                "user_agent": self.user_agent,
+                "viewport": {"width": 1280, "height": 720},
+                "args": ext_args,
+            }
+            try:
+                self._context = self._playwright.chromium.launch_persistent_context(
+                    channel="chromium",
+                    **launch_kwargs,
+                )
+            except Exception as exc:
+                if "channel" in str(exc).lower() and not self.headed:
+                    # Fallback for older Playwright builds using explicit --headless=new
+                    fallback_args = list(ext_args) + ["--headless=new"]
+                    launch_kwargs["args"] = fallback_args
+                    launch_kwargs["headless"] = False
+                    self._context = self._playwright.chromium.launch_persistent_context(**launch_kwargs)
+                else:
+                    raise
+            self._browser = self._context.browser
+            self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+            self._vpn_context_alive = True
+            return
+
+        self._browser = self._playwright.chromium.launch(
+            headless=not self.headed,
+            args=base_args + [
+                "--disable-extensions",
+                "--disable-background-networking",
+            ],
+        )
+        self._context = self._browser.new_context(
+            user_agent=self.user_agent,
+            viewport={"width": 1280, "height": 720},
+        )
+        self._page = self._context.new_page()
+        self._vpn_context_alive = False
+
+    def connect_vpn(
+        self,
+        country: Optional[str] = None,
+        country_code: str = "",
+        *,
+        on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Connect (or switch) Urban VPN on the active persistent Chromium context."""
+        target = str(country or self.vpn_config.get("country") or "").strip()
+        code = str(country_code or self.vpn_config.get("country_code") or "").strip().upper()
+        cname, ccode = normalize_country(target, code)
+        if not cname and not ccode:
+            res = {"ok": False, "connected": False, "error": "No VPN country configured."}
+            self._vpn_status = res
+            return res
+
+        self.vpn_config["enabled"] = True
+        self.vpn_config["country"] = cname or target
+        self.vpn_config["country_code"] = ccode
+
+        if not self.is_context_alive() or not self._vpn_context_alive:
+            self.setup(on_progress=on_progress, navigate_to_meta=False)
+
+        if on_progress:
+            on_progress(f"connecting_vpn:{cname or target}", None)
+
+        res = connect_urban_vpn_on_context(
+            self._context,
+            cname or target,
+            ccode,
+            ext_id=URBAN_VPN_EXT_ID,
+            keep_page=self._page,
+        )
+        self._vpn_status = res
+        return res
+
+    def inspect_vpn(self, *, check_ip: bool = False) -> Dict[str, Any]:
+        """Inspect live Urban VPN proxy & country status on the active context."""
+        if not self.is_context_alive() or not self._vpn_context_alive:
+            return dict(self._vpn_status) if self._vpn_status else {
+                "connected": False,
+                "proxy_active": False,
+                "country": "",
+                "country_code": "",
+                "ip": "",
+            }
+        live = inspect_urban_vpn_on_context(self._context, ext_id=URBAN_VPN_EXT_ID, check_ip=check_ip)
+        merged = dict(self._vpn_status)
+        merged.update(live)
+        self._vpn_status = merged
+        return merged
+
+    def ensure_vpn_connected(self, on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None) -> Dict[str, Any]:
+        """Fast check that Urban VPN proxy is still active; auto-reconnect if dropped."""
+        if not self._vpn_enabled():
+            return {"skipped": True, "connected": False}
+        live = self.inspect_vpn(check_ip=False)
+        if live.get("connected"):
+            return live
+        logger.info("[vpn] Headless Urban VPN disconnected; auto-reconnecting to %s.", self.vpn_config.get("country"))
+        return self.connect_vpn(on_progress=on_progress)
+
+    def load_meta_ai_with_cookies(
+        self,
+        cookies: Any = None,
+        cookie_records: Optional[List[Dict[str, Any]]] = None,
+        *,
+        on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None,
+    ) -> None:
+        """Apply cookies and load https://www.meta.ai/ on an already-launched (VPN-connected) context."""
+        if cookies is not None:
+            parsed_map, parsed_records = parse_cookie_records(cookies)
+            self.cookies = parsed_map
+            if cookie_records:
+                clean_recs = [r for r in (normalize_playwright_cookie(c) for c in cookie_records) if r]
+                self.cookie_records = clean_recs or parsed_records or build_default_cookie_records(self.cookies)
+            else:
+                self.cookie_records = parsed_records or build_default_cookie_records(self.cookies)
+        elif cookie_records:
+            clean_recs = [r for r in (normalize_playwright_cookie(c) for c in cookie_records) if r]
+            if clean_recs:
+                self.cookie_records = clean_recs
+
+        if not self.is_context_alive():
+            self.setup(on_progress=on_progress, navigate_to_meta=True)
+            return
+
+        if self._vpn_enabled():
+            self.ensure_vpn_connected(on_progress=on_progress)
+
+        cookie_list = self.build_playwright_cookies()
+        if cookie_list and self._context is not None:
+            try:
+                self._context.clear_cookies()
+            except Exception:
+                pass
+            self._context.add_cookies(cookie_list)
+
+        if on_progress:
+            on_progress("loading_meta_ai", None)
+
+        self._page.goto("https://www.meta.ai/", wait_until="domcontentloaded", timeout=45000)
+        self._wait_for_composer(timeout_ms=12000)
+        self._dismiss_overlays()
+        self._check_auth()
+
+        self._ready = True
+        self._current_mode = None
+        self._just_opened_home = True
+        if on_progress:
+            on_progress("browser_ready", self.capture_debug_state(take_screenshot=False))
+        logger.info("Playwright backend ready")
+
+    def setup(
+        self,
+        on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None,
+        *,
+        navigate_to_meta: bool = True,
+    ) -> None:
+        """Start Chromium, connect Urban VPN (if enabled), inject cookies, and load https://www.meta.ai/."""
         self._check_installed()
         self.close()
 
         if on_progress:
             on_progress("launching_chromium", None)
 
-        self._playwright = sync_playwright().start()
-        self._browser = self._playwright.chromium.launch(
-            headless=not self.headed,
-            args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-default-apps",
-                "--disable-sync",
-                "--disable-blink-features=AutomationControlled",
-                "--mute-audio",
-                "--no-first-run",
-                "--renderer-process-limit=1",
-                "--js-flags=--max-old-space-size=256",
-            ],
-        )
+        self._launch_context()
 
-        self._context = self._browser.new_context(
-            user_agent=self.user_agent,
-            viewport={"width": 1280, "height": 720},
-        )
+        # Connect Urban VPN BEFORE touching https://www.meta.ai/ so Meta AI never sees Heroku's raw US/EU IP!
+        if self._vpn_enabled():
+            target_country = str(self.vpn_config.get("country") or "").strip()
+            target_code = str(self.vpn_config.get("country_code") or "").strip().upper()
+            if on_progress:
+                on_progress(f"connecting_vpn:{target_country}", None)
+            vpn_res = connect_urban_vpn_on_context(
+                self._context,
+                target_country,
+                target_code,
+                ext_id=URBAN_VPN_EXT_ID,
+                keep_page=self._page,
+            )
+            self._vpn_status = vpn_res
+
+        if not navigate_to_meta:
+            return
 
         cookie_list = self.build_playwright_cookies()
         if cookie_list:
@@ -469,7 +694,6 @@ class PlaywrightBackend:
         if on_progress:
             on_progress("loading_meta_ai", None)
 
-        self._page = self._context.new_page()
         self._page.goto("https://www.meta.ai/", wait_until="domcontentloaded", timeout=45000)
         self._wait_for_composer(timeout_ms=12000)
         self._dismiss_overlays()
@@ -485,7 +709,12 @@ class PlaywrightBackend:
 
     def _ensure_ready(self, on_progress: Optional[Callable[[str, Optional[Dict[str, Any]]], None]] = None) -> None:
         if not self.is_alive():
-            self.setup(on_progress=on_progress)
+            if self.is_context_alive() and self._vpn_context_alive:
+                self.load_meta_ai_with_cookies(on_progress=on_progress)
+            else:
+                self.setup(on_progress=on_progress)
+        elif self._vpn_enabled():
+            self.ensure_vpn_connected(on_progress=on_progress)
 
     def _find_visible_composer(self):
         if not self._page:
@@ -1230,5 +1459,6 @@ class PlaywrightBackend:
         self._browser = None
         self._playwright = None
         self._ready = False
+        self._vpn_context_alive = False
         self._current_mode = None
         self._just_opened_home = False

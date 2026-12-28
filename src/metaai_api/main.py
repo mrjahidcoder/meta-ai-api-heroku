@@ -31,7 +31,7 @@ from .utils import (
     parse_cookie_records,
 )
 
-__version__ = "5.4.4"
+__version__ = "5.5.0"
 
 
 class MetaAI:
@@ -48,6 +48,7 @@ class MetaAI:
         fb_password: Optional[str] = None,
         backend: str = "auto",
         cookie_records: Optional[List[Dict[str, Any]]] = None,
+        vpn_config: Optional[Dict[str, Any]] = None,
     ):
         if cookies is None:
             cookies_map, parsed_records = get_cookie_records_from_env()
@@ -77,6 +78,7 @@ class MetaAI:
         self.fb_email = fb_email
         self.fb_password = fb_password
         self.backend_preference = (backend or "auto").strip().lower()
+        self.vpn_config: Optional[Dict[str, Any]] = dict(vpn_config) if vpn_config else None
 
         self.client = MetaAIClient(
             cookies=self.cookies,
@@ -128,6 +130,7 @@ class MetaAI:
                         headed=self.headed,
                         session_name=self.session_name,
                         user_agent=self.user_agent,
+                        vpn_config=self.vpn_config,
                     )
                     self.backend_name = "playwright"
                     logger.info("Using Playwright backend")

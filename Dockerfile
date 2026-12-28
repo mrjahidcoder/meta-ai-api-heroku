@@ -12,6 +12,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     META_AI_BROWSER_BACKEND=playwright \
     META_AI_DEFAULT_MODE=instant \
     META_AI_TIMEOUT_SECONDS=120 \
+    VPN_COUNTRY="India" \
+    VPN_AUTO_RECONNECT=1 \
+    VPN_CONNECT_ON_BOOT=1 \
+    VPN_EXTENSION_DIR=/opt/urban-vpn \
     DATA_DIR=/tmp/metaai-data \
     HOST=0.0.0.0 \
     PORT=8000
@@ -31,11 +35,14 @@ RUN apt-get update && \
     chmod -R a+rX /ms-playwright && \
     rm -rf /var/lib/apt/lists/*
 
-# Copy source and install package
+# Copy source and install package, then pre-bake unpacked Urban VPN Proxy extension
+# (canonical RSA key injected into manifest.json so Chromium always loads eppiocemhmnlbhjplcgkofciiegomcon)
 COPY src ./src
 COPY README.md LICENSE MANIFEST.in ./
 RUN pip install --no-cache-dir --no-deps . && \
-    python -c "import metaai_api.api_server; print('metaai_api import OK')"
+    python -c "import metaai_api.api_server; print('metaai_api import OK')" && \
+    python -m metaai_api.vpn_manager install --dir /opt/urban-vpn && \
+    chmod -R a+rX /opt/urban-vpn
 
 # Run as non-root user (also writable by Heroku's dynamic random UIDs)
 RUN useradd -m -u 10001 metaai && \

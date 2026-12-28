@@ -152,6 +152,11 @@ class FetchMediaRequest(BaseModel):
     card_type: str = Field("IMAGE_CARD", pattern="^(IMAGE_CARD|VIDEO_CARD)$")
 
 
+class VPNCountryRequest(BaseModel):
+    country: str = Field(..., min_length=2, max_length=80, description="Any Urban VPN country name or ISO-2 code (e.g. 'India', 'Singapore', 'United Kingdom', 'USA').")
+    connect_now: bool = True
+
+
 class HealthResponse(BaseModel):
     ok: bool = True
     status: str
@@ -170,6 +175,15 @@ class HealthResponse(BaseModel):
     active_job_id: Optional[str] = None
     browser_backend: Optional[str] = None
     last_error: Optional[str] = None
+    vpn_enabled: bool = False
+    vpn_connected: bool = False
+    vpn_country: str = ""
+    vpn_country_code: str = ""
+    vpn_sticky_country: str = ""
+    vpn_sticky_country_code: str = ""
+    vpn_last_step: str = ""
+    vpn_last_error: str = ""
+    vpn_steps: List[str] = Field(default_factory=list)
 
 
 ADMIN_HTML = """<!doctype html>
@@ -226,6 +240,7 @@ ADMIN_HTML = """<!doctype html>
       <div class="stat"><div class="k">Worker</div><div class="v" id="st-worker">-</div></div>
       <div class="stat"><div class="k">Storage</div><div class="v" id="st-storage">-</div></div>
       <div class="stat"><div class="k">Media Upload</div><div class="v" id="st-media">-</div></div>
+      <div class="stat"><div class="k">Urban VPN</div><div class="v" id="st-vpn">-</div></div>
     </div>
     <div class="row">
       <button type="button" class="sec" id="refresh-btn">Refresh Status</button>
@@ -241,6 +256,36 @@ ADMIN_HTML = """<!doctype html>
     <h2>API Authentication</h2>
     <label for="api-key">API Key (<code>X-API-Key</code> / <code>META_AI_API_KEY</code> — leave blank if auth disabled)</label>
     <input type="password" id="api-key" placeholder="Enter your API key">
+  </div>
+
+  <div class="card">
+    <h2>Urban VPN Country (Headless Auto-Connect — Persisted in Postgres)</h2>
+    <p class="sub">Choose <strong>India</strong> or <strong>any country</strong> supported by Urban VPN. Your chosen country is saved in PostgreSQL and auto-reconnects after every Heroku dyno restart until you change it.</p>
+    <label for="vpn-select">Quick Pick Country</label>
+    <select id="vpn-select">
+      <option value="India">India (IN)</option>
+      <option value="Singapore">Singapore (SG)</option>
+      <option value="United Kingdom">United Kingdom (GB)</option>
+      <option value="United States">United States (US)</option>
+      <option value="Canada">Canada (CA)</option>
+      <option value="Germany">Germany (DE)</option>
+      <option value="Australia">Australia (AU)</option>
+      <option value="Japan">Japan (JP)</option>
+      <option value="United Arab Emirates">United Arab Emirates (AE)</option>
+      <option value="Netherlands">Netherlands (NL)</option>
+      <option value="France">France (FR)</option>
+      <option value="Brazil">Brazil (BR)</option>
+      <option value="">-- Or type any country below --</option>
+    </select>
+    <label for="vpn-custom">Custom Country Name or ISO-2 Code (optional — overrides dropdown)</label>
+    <input type="text" id="vpn-custom" placeholder="e.g. India, Singapore, DE, JP, South Korea, Indonesia">
+    <div class="row">
+      <button type="button" id="vpn-save-btn">Save &amp; Connect VPN</button>
+      <button type="button" class="sec" id="vpn-reconnect-btn">Reconnect Now</button>
+      <button type="button" class="sec" id="vpn-status-btn">Check Live VPN IP</button>
+      <button type="button" class="danger" id="vpn-disable-btn">Disable VPN</button>
+    </div>
+    <div id="vpn-msg" class="msg hidden"></div>
   </div>
 
   <div class="card">
@@ -321,6 +366,16 @@ ADMIN_HTML = """<!doctype html>
       $('st-storage').textContent = d.session_backend || 'file';
       $('st-media').textContent = d.ffmpeg_available ? 'Image / Video / Audio' : 'Image / MP4 (no ffmpeg)';
       $('st-media').className = 'v ' + (d.ffmpeg_available ? 'ok' : 'warn');
+      if (!d.vpn_enabled) {
+        $('st-vpn').textContent = 'Disabled';
+        $('st-vpn').className = 'v';
+      } else if (d.vpn_connected) {
+        $('st-vpn').textContent = 'Connected (' + (d.vpn_country || d.vpn_sticky_country || 'VPN') + ')';
+        $('st-vpn').className = 'v ok';
+      } else {
+        $('st-vpn').textContent = 'Pending (' + (d.vpn_sticky_country || 'VPN') + ')';
+        $('st-vpn').className = 'v warn';
+      }
     } catch (e) {
       $('st-ok').textContent = 'Offline';
       $('st-ok').className = 'v err';
@@ -410,6 +465,58 @@ ADMIN_HTML = """<!doctype html>
     const r = await fetch('/cookies', { method: 'DELETE', headers: headers(false) });
     const d = await r.json().catch(() => ({}));
     show('cookie-msg', 'HTTP ' + r.status + '\\n' + JSON.stringify(d, null, 2));
+    refreshHealth();
+  };
+
+  $('vpn-save-btn').onclick = async () => {
+    const btn = $('vpn-save-btn');
+    const country = ($('vpn-custom').value.trim() || $('vpn-select').value.trim());
+    if (!country) {
+      show('vpn-msg', 'Please select or enter a country name or ISO-2 code.');
+      return;
+    }
+    btn.disabled = true;
+    show('vpn-msg', 'Saving & connecting Urban VPN to ' + country + ' (takes ~10-20s)...');
+    try {
+      const r = await fetch('/api/vpn/country', {
+        method: 'POST',
+        headers: headers(true),
+        body: JSON.stringify({ country, connect_now: true }),
+      });
+      const d = await r.json().catch(() => ({}));
+      show('vpn-msg', 'HTTP ' + r.status + '\\n' + JSON.stringify(d, null, 2));
+      refreshHealth();
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('vpn-reconnect-btn').onclick = async () => {
+    const btn = $('vpn-reconnect-btn');
+    btn.disabled = true;
+    show('vpn-msg', 'Reconnecting Urban VPN...');
+    try {
+      const r = await fetch('/api/vpn/reconnect', { method: 'POST', headers: headers(false) });
+      const d = await r.json().catch(() => ({}));
+      show('vpn-msg', 'HTTP ' + r.status + '\\n' + JSON.stringify(d, null, 2));
+      refreshHealth();
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('vpn-status-btn').onclick = async () => {
+    show('vpn-msg', 'Checking live Urban VPN status & exit IP...');
+    const r = await fetch('/api/vpn/status?refresh=true', { headers: headers(false) });
+    const d = await r.json().catch(() => ({}));
+    show('vpn-msg', 'HTTP ' + r.status + '\\n' + JSON.stringify(d, null, 2));
+    refreshHealth();
+  };
+
+  $('vpn-disable-btn').onclick = async () => {
+    const r = await fetch('/api/vpn/clear?disable=true', { method: 'POST', headers: headers(false) });
+    const d = await r.json().catch(() => ({}));
+    show('vpn-msg', 'HTTP ' + r.status + '\\n' + JSON.stringify(d, null, 2));
     refreshHealth();
   };
 
@@ -627,6 +734,9 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         browser_worker.start()
+        boot_vpn = str(cfg_env.get("VPN_CONNECT_ON_BOOT", "1")).strip().lower() not in ("0", "false", "no", "off")
+        if boot_vpn and browser_worker.vpn_store.is_enabled():
+            browser_worker.schedule_boot_vpn_connect()
         try:
             yield
         finally:
@@ -923,6 +1033,9 @@ def create_app(
 
         try:
             await asyncio.to_thread(browser_worker.reset_browser, 15.0)
+            boot_vpn = str(cfg_env.get("VPN_CONNECT_ON_BOOT", "1")).strip().lower() not in ("0", "false", "no", "off")
+            if boot_vpn and browser_worker.vpn_store.is_enabled():
+                browser_worker.schedule_boot_vpn_connect()
         except Exception as exc:
             logger.warning("[api] Browser reset after cookie update reported: %s", exc)
 
@@ -944,6 +1057,47 @@ def create_app(
             "message": "Saved runtime cookies cleared (reverted to environment variables if present).",
             **status_obj,
         }
+
+    # ================================================================
+    # Urban VPN Management (Any Country, Persistent Across Restarts)
+    # ================================================================
+
+    @app.get("/api/vpn/status")
+    async def vpn_status(
+        refresh: bool = Query(False),
+        _=Depends(verify_api_key),
+    ):
+        return await asyncio.to_thread(browser_worker.get_vpn_status, refresh=refresh)
+
+    @app.post("/api/vpn/country")
+    async def vpn_set_country(req: VPNCountryRequest, _=Depends(verify_api_key)):
+        try:
+            return await asyncio.to_thread(
+                browser_worker.set_vpn_country,
+                req.country,
+                connect_now=req.connect_now,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    @app.post("/api/vpn/reconnect")
+    async def vpn_reconnect(_=Depends(verify_api_key)):
+        try:
+            return await asyncio.to_thread(browser_worker.reconnect_vpn)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    @app.post("/api/vpn/clear")
+    async def vpn_clear(
+        disable: bool = Query(True),
+        _=Depends(verify_api_key),
+    ):
+        try:
+            return await asyncio.to_thread(browser_worker.clear_vpn, disable=disable)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
 
     # ================================================================
     # Legacy Synchronous Endpoints (Serialized & Non-Blocking Event Loop)
@@ -1099,6 +1253,9 @@ def create_app(
     async def reset_client(_=Depends(verify_api_key)):
         try:
             await asyncio.to_thread(browser_worker.reset_browser, 20.0)
+            boot_vpn = str(cfg_env.get("VPN_CONNECT_ON_BOOT", "1")).strip().lower() not in ("0", "false", "no", "off")
+            if boot_vpn and browser_worker.vpn_store.is_enabled():
+                browser_worker.schedule_boot_vpn_connect()
             return {"ok": True, "status": "reset", "message": "Browser session closed and will restart on next request."}
         except Exception as exc:
             raise HTTPException(status_code=_error_code_from_exception(exc), detail=str(exc))

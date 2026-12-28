@@ -50,6 +50,7 @@ from .utils import (
     logger,
     normalize_mode,
 )
+from .vpn_manager import COUNTRY_CODE_TO_NAME, VPNConfigStore
 
 try:
     from PIL import Image as PILImage
@@ -148,8 +149,14 @@ class BrowserWorker:
         default_timeout: int = 120,
         backend_preference: str = "auto",
         client_factory: Optional[Callable[[Dict[str, str], Optional[str]], Any]] = None,
+        vpn_store: Optional[VPNConfigStore] = None,
     ):
         self.cookie_store = cookie_store
+        self.vpn_store = vpn_store or VPNConfigStore(
+            env=getattr(cookie_store, "_env", None),
+            data_dir=str(getattr(cookie_store, "_data_dir", "")) or None,
+            pg_kv=getattr(cookie_store, "_pg", None),
+        )
         self.headed = headed
         self.default_mode = normalize_mode(default_mode, default="instant")
         self.default_timeout = max(30, min(600, int(default_timeout or 120)))
@@ -158,6 +165,9 @@ class BrowserWorker:
 
         self._client: Optional[Any] = None
         self._client_cookie_sig: Optional[str] = None
+        self._client_vpn_sig: Optional[str] = None
+        self._vpn_warmup_backend: Optional[Any] = None
+        self._vpn_live: Dict[str, Any] = {}
         self._queue: queue.Queue = queue.Queue()
         self._state_lock = threading.RLock()
         self._jobs: "OrderedDict[str, JobRecord]" = OrderedDict()
@@ -217,6 +227,27 @@ class BrowserWorker:
         )
         return f"{items}|{rec_items}|{access_token or ''}"
 
+    def _vpn_signature(self, vpn_cfg: Dict[str, Any]) -> str:
+        if not vpn_cfg or not vpn_cfg.get("enabled"):
+            return "off"
+        return f"on|{vpn_cfg.get('country_code') or ''}|{vpn_cfg.get('country') or ''}"
+
+    def _sync_vpn_live_from_backend(self, backend: Optional[Any]) -> None:
+        if backend is None or not hasattr(backend, "get_vpn_status"):
+            return
+        st = backend.get_vpn_status()
+        if isinstance(st, dict) and st:
+            with self._state_lock:
+                self._vpn_live = dict(st)
+
+    def _close_vpn_warmup_on_worker(self) -> None:
+        if self._vpn_warmup_backend is not None:
+            try:
+                self._vpn_warmup_backend.close()
+            except Exception:
+                pass
+            self._vpn_warmup_backend = None
+
     def _close_client_on_worker(self) -> None:
         if self._client is not None:
             try:
@@ -224,9 +255,14 @@ class BrowserWorker:
             except Exception as exc:
                 logger.debug("Error closing MetaAI client: %s", exc)
             self._client = None
+        self._close_vpn_warmup_on_worker()
         self._client_cookie_sig = None
+        self._client_vpn_sig = None
         with self._state_lock:
             self._browser_ready = False
+            if self._vpn_live:
+                self._vpn_live["connected"] = False
+                self._vpn_live["proxy_active"] = False
 
     def _capture_debug_on_worker(self, *, take_screenshot: bool = False) -> Dict[str, Any]:
         if self._client is None or not hasattr(self._client, "capture_debug_state"):
@@ -250,13 +286,36 @@ class BrowserWorker:
                 "Meta AI cookies are not configured. Set META_AI_COOKIES_JSON (or META_AI_DATR & META_AI_ECTO_1_SESS) or POST /cookies."
             )
 
+        vpn_cfg = self.vpn_store.get_active()
+        vpn_sig = self._vpn_signature(vpn_cfg)
         sig = self._cookie_signature(cookies, cookie_records, access_token)
-        if self._client is not None and self._client_cookie_sig != sig:
-            logger.info("[worker] Cookies changed; recycling browser session.")
+
+        if self._client is not None and (self._client_cookie_sig != sig or self._client_vpn_sig != vpn_sig):
+            # If only cookies changed on an already VPN-connected Playwright browser, reuse the VPN tunnel!
+            pw_browser = getattr(self._client, "_browser", None)
+            if (
+                self._client_vpn_sig == vpn_sig
+                and vpn_cfg.get("enabled")
+                and pw_browser is not None
+                and hasattr(pw_browser, "load_meta_ai_with_cookies")
+                and pw_browser.is_context_alive()
+            ):
+                logger.info("[worker] Cookies updated; reloading Meta AI over active Urban VPN session.")
+                pw_browser.load_meta_ai_with_cookies(cookies, cookie_records, on_progress=on_progress)
+                self._client.cookies = dict(cookies)
+                self._client.cookie_records = list(cookie_records)
+                self._client_cookie_sig = sig
+                self._sync_vpn_live_from_backend(pw_browser)
+                with self._state_lock:
+                    self._browser_ready = True
+                    self._browser_backend = getattr(self._client, "backend_name", None) or "playwright"
+                return self._client
+            logger.info("[worker] Cookies or VPN country changed; recycling browser session.")
             self._close_client_on_worker()
 
         if self._client is None:
             if self._client_factory is not None:
+                self._close_vpn_warmup_on_worker()
                 self._client = self._client_factory(cookies, access_token)
             else:
                 self._client = MetaAI(
@@ -265,8 +324,25 @@ class BrowserWorker:
                     access_token=access_token,
                     headed=self.headed,
                     backend=self.backend_preference,
+                    vpn_config=vpn_cfg if vpn_cfg.get("enabled") else None,
                 )
+                # Hand off already-connected boot VPN browser so first request has zero VPN wait!
+                if (
+                    self._vpn_warmup_backend is not None
+                    and self._client_vpn_sig == vpn_sig
+                    and hasattr(self._vpn_warmup_backend, "is_context_alive")
+                    and self._vpn_warmup_backend.is_context_alive()
+                ):
+                    warm = self._vpn_warmup_backend
+                    self._vpn_warmup_backend = None
+                    warm.load_meta_ai_with_cookies(cookies, cookie_records, on_progress=on_progress)
+                    self._client._browser = warm
+                    self._client.backend_name = "playwright"
+                    self._client.generation_api.browser = warm
+                else:
+                    self._close_vpn_warmup_on_worker()
             self._client_cookie_sig = sig
+            self._client_vpn_sig = vpn_sig
 
         # Ensure browser is launched (and auto-recover if dead)
         if hasattr(self._client, "_get_browser"):
@@ -274,6 +350,7 @@ class BrowserWorker:
                 self._client._get_browser(on_progress=on_progress)
             except TypeError:
                 self._client._get_browser()
+        self._sync_vpn_live_from_backend(getattr(self._client, "_browser", None))
         with self._state_lock:
             self._browser_ready = True
             self._browser_backend = getattr(self._client, "backend_name", None) or "playwright"
@@ -809,10 +886,171 @@ class BrowserWorker:
                 pass
         return cached
 
+    # ================================================================
+    # Urban VPN Headless Controls (Thread-safe -> Worker Thread)
+    # ================================================================
+
+    def _active_playwright_backend_on_worker(self) -> Optional[Any]:
+        if self._client is not None:
+            b = getattr(self._client, "_browser", None)
+            if b is not None and hasattr(b, "connect_vpn"):
+                return b
+        if self._vpn_warmup_backend is not None:
+            return self._vpn_warmup_backend
+        return None
+
+    def _connect_vpn_on_worker(self, country: Optional[str] = None, country_code: str = "") -> Dict[str, Any]:
+        vpn_cfg = self.vpn_store.get_active()
+        target_country = str(country or vpn_cfg.get("country") or "").strip()
+        target_code = str(country_code or vpn_cfg.get("country_code") or "").strip().upper()
+        if not target_country and not target_code:
+            return {"ok": False, "connected": False, "error": "VPN is disabled or no country is configured."}
+
+        backend = self._active_playwright_backend_on_worker()
+        if backend is not None and hasattr(backend, "is_context_alive") and backend.is_context_alive() and getattr(backend, "_vpn_context_alive", False):
+            res = backend.connect_vpn(target_country, target_code)
+            self._sync_vpn_live_from_backend(backend)
+            self._client_vpn_sig = self._vpn_signature(self.vpn_store.get_active())
+            if res.get("connected") and self._client is not None and getattr(backend, "_ready", False):
+                try:
+                    backend._page.goto("https://www.meta.ai/", wait_until="domcontentloaded", timeout=35000)
+                except Exception:
+                    pass
+            return res
+
+        # If cookies are configured and no client exists, launch full client (connects VPN before Meta AI).
+        if self.cookie_store.is_configured() and self._client_factory is None:
+            self._close_client_on_worker()
+            try:
+                self._ensure_client_on_worker()
+                b = self._active_playwright_backend_on_worker()
+                if b is not None:
+                    self._sync_vpn_live_from_backend(b)
+                    return b.get_vpn_status()
+            except AuthenticationError as exc:
+                # Even if Meta AI cookies were expired, keep live VPN status visible!
+                b = self._active_playwright_backend_on_worker()
+                if b is not None:
+                    self._sync_vpn_live_from_backend(b)
+                    st = dict(b.get_vpn_status())
+                    st["meta_ai_note"] = str(exc)
+                    return st
+                with self._state_lock:
+                    st = dict(self._vpn_live)
+                st["meta_ai_note"] = str(exc)
+                return st
+
+        # No cookies configured yet (or warmup-only mode): launch persistent Playwright with Urban VPN only!
+        from .playwright_backend import PlaywrightBackend
+
+        self._close_client_on_worker()
+        warm = PlaywrightBackend(
+            cookies={},
+            headed=self.headed,
+            vpn_config={"enabled": True, "country": target_country, "country_code": target_code},
+        )
+        warm.setup(navigate_to_meta=False)
+        self._vpn_warmup_backend = warm
+        self._client_vpn_sig = self._vpn_signature(self.vpn_store.get_active())
+        self._sync_vpn_live_from_backend(warm)
+        with self._state_lock:
+            self._browser_backend = "playwright"
+        return warm.get_vpn_status()
+
+    def schedule_boot_vpn_connect(self) -> None:
+        """Queue non-blocking Urban VPN auto-connect right after FastAPI startup."""
+        if self._client_factory is not None or not self.vpn_store.is_enabled():
+            return
+        self.start()
+
+        def _do_boot():
+            try:
+                cfg = self.vpn_store.get_active()
+                if not cfg.get("enabled") or not cfg.get("country"):
+                    return {"skipped": True}
+                logger.info(
+                    "[vpn] Boot auto-connect starting for sticky country: %s (%s)",
+                    cfg.get("country"),
+                    cfg.get("country_code") or "?",
+                )
+                return self._connect_vpn_on_worker(cfg["country"], cfg.get("country_code", ""))
+            except Exception as exc:
+                logger.warning("[vpn] Boot auto-connect failed: %s", exc)
+                with self._state_lock:
+                    self._vpn_live["error"] = str(exc)
+                    self._vpn_live["connected"] = False
+                return {"ok": False, "error": str(exc)}
+
+        self._queue.put(("control", _ControlTask(_do_boot), None))
+
+    def get_vpn_status(self, *, refresh: bool = False) -> Dict[str, Any]:
+        cfg = self.vpn_store.get_active()
+        with self._state_lock:
+            busy = self._worker_busy
+            live = dict(self._vpn_live)
+
+        if refresh and not busy and self._client_factory is None:
+            def _do_inspect():
+                b = self._active_playwright_backend_on_worker()
+                if b is None or not hasattr(b, "inspect_vpn"):
+                    return None
+                st = b.inspect_vpn(check_ip=True)
+                self._sync_vpn_live_from_backend(b)
+                return st
+
+            try:
+                inspected = self.run_control(_do_inspect, timeout=25.0)
+                if isinstance(inspected, dict):
+                    live = dict(inspected)
+            except Exception as exc:
+                live["inspect_error"] = str(exc)
+
+        return {
+            "ok": True,
+            "configured": cfg,
+            "live": live,
+            "supported_countries_count": len(COUNTRY_CODE_TO_NAME),
+        }
+
+    def set_vpn_country(self, country: str, *, connect_now: bool = True) -> Dict[str, Any]:
+        saved = self.vpn_store.set_country(country)
+        out: Dict[str, Any] = {"ok": True, "configured": saved}
+        if connect_now and self._client_factory is None:
+            out["connect"] = self.run_control(
+                lambda: self._connect_vpn_on_worker(saved["country"], saved.get("country_code", "")),
+                timeout=85.0,
+            )
+        return out
+
+    def reconnect_vpn(self) -> Dict[str, Any]:
+        cfg = self.vpn_store.get_active()
+        if not cfg.get("enabled") or not cfg.get("country"):
+            return {"ok": False, "connected": False, "error": "No sticky VPN country configured."}
+        if self._client_factory is not None:
+            return {"ok": True, "skipped": True, "configured": cfg}
+        return self.run_control(
+            lambda: self._connect_vpn_on_worker(cfg["country"], cfg.get("country_code", "")),
+            timeout=85.0,
+        )
+
+    def clear_vpn(self, *, disable: bool = True) -> Dict[str, Any]:
+        cfg = self.vpn_store.disable() if disable else self.vpn_store.clear_override()
+        if self._client_factory is None:
+            try:
+                self.reset_browser(timeout=20.0)
+            except Exception:
+                pass
+        with self._state_lock:
+            self._vpn_live = {}
+        return {"ok": True, "configured": cfg}
+
     def get_health(self) -> Dict[str, Any]:
         cookie_status = self.cookie_store.get_public_status()
+        vpn_cfg = self.vpn_store.get_active()
         with self._state_lock:
             queued = sum(1 for r in self._jobs.values() if r.status == "queued")
+            v_live = dict(self._vpn_live)
+            v_steps = [str(s) for s in (v_live.get("steps") or [])[-6:]]
             return {
                 "ok": True,
                 "status": "ok",
@@ -831,4 +1069,13 @@ class BrowserWorker:
                 "media_upload_supported": True,
                 "ffmpeg_available": is_ffmpeg_available(),
                 "last_error": self._last_error,
+                "vpn_enabled": bool(vpn_cfg.get("enabled")),
+                "vpn_connected": bool(v_live.get("connected")),
+                "vpn_country": str(v_live.get("country") or ""),
+                "vpn_country_code": str(v_live.get("country_code") or ""),
+                "vpn_sticky_country": str(vpn_cfg.get("country") or "") if vpn_cfg.get("enabled") else "",
+                "vpn_sticky_country_code": str(vpn_cfg.get("country_code") or "") if vpn_cfg.get("enabled") else "",
+                "vpn_last_step": str(v_live.get("last_step") or (v_steps[-1] if v_steps else "")),
+                "vpn_last_error": str(v_live.get("error") or ""),
+                "vpn_steps": v_steps,
             }
