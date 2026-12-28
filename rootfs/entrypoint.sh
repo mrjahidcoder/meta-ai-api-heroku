@@ -439,6 +439,8 @@ main() {
   fi
   if [[ "$CHROME_DISABLE_EXTENSIONS" == "1" ]]; then
     CHROME_FLAGS+=("--disable-extensions")
+  else
+    CHROME_FLAGS+=("--enable-unsafe-extension-debugging")
   fi
   if [[ "$CHROME_ENABLE_SYNC" != "1" ]]; then
     CHROME_FLAGS+=("--disable-sync")

@@ -1,4 +1,6 @@
 {
+  "DeveloperToolsAvailability": 1,
+  "RemoteDebuggingAllowed": true,
   "ExtensionInstallForcelist": [
     "eppiocemhmnlbhjplcgkofciiegomcon;https://clients2.google.com/service/update2/crx"
   ]

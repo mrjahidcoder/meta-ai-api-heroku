@@ -1474,7 +1474,7 @@ class UrbanVPNManager:
         started = time.monotonic()
         self._last_reconnect_at = started
 
-        if not self.wait_for_extension_installed(timeout=min(30.0, timeout)):
+        if not self.wait_for_extension_installed(timeout=min(45.0, timeout)):
             res = {
                 "ok": False,
                 "connected": False,
@@ -1520,6 +1520,7 @@ class UrbanVPNManager:
 
         popup_url = self._get_popup_url()
         browser_cdp: Optional[_SyncCDP] = None
+        direct_popup_cdp: Optional[_SyncCDP] = None
         target_id: Optional[str] = None
         popup_sid: Optional[str] = None
         last_ui: Dict[str, Any] = {}
@@ -1536,21 +1537,59 @@ class UrbanVPNManager:
                 raise RuntimeError("CDP Target.createTarget returned empty targetId.")
             steps.append(f"opened_popup:{popup_url}")
 
-            att = browser_cdp.call(
-                "Target.attachToTarget",
-                {"targetId": target_id, "flatten": True},
-                timeout=8.0,
-            )
-            popup_sid = str(att.get("sessionId") or "")
-            if not popup_sid:
-                raise RuntimeError("CDP Target.attachToTarget returned empty sessionId.")
-            try:
-                browser_cdp.call("Runtime.enable", {}, timeout=4.0, session_id=popup_sid)
-                browser_cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=4.0, session_id=popup_sid)
-            except Exception:
-                pass
+            attach_err: Optional[Exception] = None
+            for att_try in range(3):
+                try:
+                    att = browser_cdp.call(
+                        "Target.attachToTarget",
+                        {"targetId": target_id, "flatten": True},
+                        timeout=8.0,
+                    )
+                    popup_sid = str(att.get("sessionId") or "")
+                    if popup_sid:
+                        attach_err = None
+                        break
+                except Exception as exc:
+                    attach_err = exc
+                    time.sleep(0.4)
+
+            if popup_sid:
+                try:
+                    browser_cdp.call("Runtime.enable", {}, timeout=4.0, session_id=popup_sid)
+                    browser_cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=4.0, session_id=popup_sid)
+                except Exception:
+                    pass
+            else:
+                # Defensive fallback: try direct page WebSocket from /json/list if browser-level attach failed.
+                page_ws = ""
+                try:
+                    lr = httpx.get(f"{self.cdp_url}/json/list", timeout=4.0)
+                    if lr.status_code == 200:
+                        for item in lr.json():
+                            if str(item.get("id") or "") == target_id and item.get("webSocketDebuggerUrl"):
+                                page_ws = str(item["webSocketDebuggerUrl"])
+                                break
+                except Exception:
+                    pass
+                if page_ws:
+                    direct_popup_cdp = _SyncCDP(page_ws, timeout=10.0)
+                    try:
+                        direct_popup_cdp.call("Runtime.enable", {}, timeout=4.0)
+                        direct_popup_cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=4.0)
+                    except Exception:
+                        pass
+                    steps.append("attached_via_page_ws")
+                else:
+                    raise attach_err or RuntimeError("CDP Target.attachToTarget returned empty sessionId.")
 
             def eval_popup(expr: str, *, await_promise: bool = False, user_gesture: bool = False, timeout_s: float = 10.0) -> Any:
+                if direct_popup_cdp is not None:
+                    return direct_popup_cdp.eval_js(
+                        expr,
+                        timeout=timeout_s,
+                        await_promise=await_promise,
+                        user_gesture=user_gesture,
+                    )
                 return browser_cdp.eval_js(
                     expr,
                     timeout=timeout_s,
@@ -1711,7 +1750,15 @@ class UrbanVPNManager:
                         steps.append(f"a{attempt}:play_js:{play_res}")
                     elif isinstance(st_before.get("play_rect"), dict):
                         px, py = st_before["play_rect"]["x"], st_before["play_rect"]["y"]
-                        self._cdp_mouse_click(browser_cdp, popup_sid, px, py)
+                        if direct_popup_cdp is not None:
+                            for ev_type, clicks in (("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 1)):
+                                params: Dict[str, Any] = {"type": ev_type, "x": int(px), "y": int(py)}
+                                if clicks:
+                                    params["button"] = "left"
+                                    params["clickCount"] = clicks
+                                direct_popup_cdp.call("Input.dispatchMouseEvent", params, timeout=4.0)
+                        else:
+                            self._cdp_mouse_click(browser_cdp, popup_sid, px, py)
                         steps.append(f"a{attempt}:play_mouse:{px},{py}")
                     else:
                         play_res = eval_popup(_POPUP_CLICK_PLAY_JS, user_gesture=True) or {}
@@ -1817,6 +1864,8 @@ class UrbanVPNManager:
             print(f"[vpn] Reconnect error for {target_label}: {exc} steps={steps}", file=sys.stderr, flush=True)
             return res
         finally:
+            if direct_popup_cdp is not None:
+                direct_popup_cdp.close()
             if browser_cdp is not None:
                 if popup_sid:
                     try:
@@ -2020,6 +2069,8 @@ class UrbanVPNManager:
                 "vpn_last_step": str(steps_list[-1]) if steps_list else "",
                 "vpn_last_error": str(last_rec.get("error") or ""),
                 "vpn_steps": [str(s) for s in steps_list[-6:]],
+                "vpn_sw_awake": bool(self._live.get("service_worker_awake")),
+                "vpn_inspect_error": str(self._live.get("inspect_error") or ""),
             }
 
 
