@@ -58,6 +58,10 @@
       "value": "1",
       "required": false
     },
+    "VPN_AUTH_TOKEN": {
+      "description": "Optional: Pre-seeded Urban VPN anonymous auth token (auto-generated on build or 1-click registered from / dashboard if Heroku IP hits HTTP 429).",
+      "required": false
+    },
     "DATA_DIR": {
       "description": "Writable ephemeral directory on Heroku (runtime cookie updates are persisted in PostgreSQL via DATABASE_URL).",
       "value": "/tmp/metaai-data"

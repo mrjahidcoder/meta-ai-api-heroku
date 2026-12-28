@@ -31,7 +31,7 @@ from .utils import (
     parse_cookie_records,
 )
 
-__version__ = "5.5.1"
+__version__ = "5.5.2"
 
 
 class MetaAI:

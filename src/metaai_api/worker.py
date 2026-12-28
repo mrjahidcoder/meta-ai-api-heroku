@@ -1010,9 +1010,26 @@ class BrowserWorker:
         return {
             "ok": True,
             "configured": cfg,
+            "has_auth_token": bool(self.vpn_store.load_auth_tokens().get("AUTH_ANONYMOUS_AUTH_TOKEN")),
             "live": live,
             "supported_countries_count": len(COUNTRY_CODE_TO_NAME),
         }
+
+    def set_vpn_auth_token(self, auth_token: Any, *, connect_now: bool = True) -> Dict[str, Any]:
+        """Persist a fresh Urban VPN anonymous auth token (e.g. registered in browser) to Postgres & connect."""
+        self.vpn_store.save_raw_auth_token(auth_token)
+        cfg = self.vpn_store.get_active()
+        out: Dict[str, Any] = {
+            "ok": True,
+            "token_saved": True,
+            "configured": cfg,
+        }
+        if connect_now and cfg.get("enabled") and cfg.get("country") and self._client_factory is None:
+            out["connect"] = self.run_control(
+                lambda: self._connect_vpn_on_worker(cfg["country"], cfg.get("country_code", "")),
+                timeout=85.0,
+            )
+        return out
 
     def set_vpn_country(self, country: str, *, connect_now: bool = True) -> Dict[str, Any]:
         saved = self.vpn_store.set_country(country)

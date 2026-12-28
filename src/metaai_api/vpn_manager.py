@@ -41,6 +41,12 @@ from .utils import logger
 
 URBAN_VPN_EXT_ID = "eppiocemhmnlbhjplcgkofciiegomcon"
 URBAN_VPN_POPUP_PATH = "popup/index.html"
+URBAN_VPN_BOOT_PATH = "manifest.json"
+URBAN_VPN_REGISTER_URL = (
+    "https://api-pro.urban-vpn.com/rest/v1/registrations/clientApps/"
+    "URBAN_VPN_BROWSER_EXTENSION/users/anonymous"
+)
+SEED_AUTH_FILENAME = ".seed_auth.json"
 URBAN_VPN_CRX_URL = (
     "https://clients2.google.com/service/update2/crx"
     "?response=redirect&prodversion=131.0.6778.204&acceptformat=crx2,crx3"
@@ -364,7 +370,66 @@ def is_valid_unpacked_extension(ext_dir: Path) -> bool:
     )
 
 
-def download_and_unpack_urban_vpn(target_dir: Path, *, timeout: float = 45.0, force: bool = False) -> Path:
+def normalize_auth_token_json(raw: Any) -> Optional[str]:
+    """Normalize a raw token string or Urban VPN anonymous auth dict into a JSON string."""
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        if raw.get("value"):
+            obj = dict(raw)
+            obj.setdefault("type", "anonm")
+            obj.setdefault("expired", False)
+            return json.dumps(obj, separators=(",", ":"))
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and parsed.get("value"):
+                parsed.setdefault("type", "anonm")
+                parsed.setdefault("expired", False)
+                return json.dumps(parsed, separators=(",", ":"))
+        except ValueError:
+            return None
+        return None
+    return json.dumps({"type": "anonm", "value": text, "expired": False}, separators=(",", ":"))
+
+
+def register_anonymous_token_http(*, timeout: float = 12.0) -> Optional[Dict[str, Any]]:
+    """Best-effort single call to Urban VPN's official anonymous registration API."""
+    try:
+        resp = requests.post(
+            URBAN_VPN_REGISTER_URL,
+            json={"clientApp": {"name": "URBAN_VPN_BROWSER_EXTENSION", "browser": "CHROME"}},
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": (
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+            },
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("value"):
+                return data
+        else:
+            logger.info("[vpn] Best-effort build/seed registration returned HTTP %d.", resp.status_code)
+    except Exception as exc:
+        logger.debug("[vpn] Best-effort seed registration skipped: %s", exc)
+    return None
+
+
+def download_and_unpack_urban_vpn(
+    target_dir: Path,
+    *,
+    timeout: float = 45.0,
+    force: bool = False,
+    seed_token: bool = True,
+) -> Path:
     """Download & unpack official Urban VPN Proxy extension with canonical manifest key."""
     target_dir = Path(target_dir)
     if not force and is_valid_unpacked_extension(target_dir):
@@ -421,14 +486,23 @@ def download_and_unpack_urban_vpn(target_dir: Path, *, timeout: float = 45.0, fo
             manifest["key"] = pub_key_b64
             manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
+        if seed_token:
+            tok = register_anonymous_token_http(timeout=10.0)
+            if tok:
+                (tmp_dir / SEED_AUTH_FILENAME).write_text(
+                    json.dumps({"AUTH_ANONYMOUS_AUTH_TOKEN": json.dumps(tok, separators=(",", ":"))}),
+                    encoding="utf-8",
+                )
+
         if target_dir.exists():
             shutil.rmtree(target_dir, ignore_errors=True)
         shutil.move(str(tmp_dir), str(target_dir))
         logger.info(
-            "[vpn] Installed Urban VPN v%s into %s (canonical_key=%s).",
+            "[vpn] Installed Urban VPN v%s into %s (canonical_key=%s, seeded_token=%s).",
             manifest.get("version", "?"),
             target_dir,
             bool(manifest.get("key")),
+            (target_dir / SEED_AUTH_FILENAME).is_file(),
         )
         return target_dir
     except Exception:
@@ -660,7 +734,7 @@ class VPNConfigStore:
         return self.get_active()
 
     def load_auth_tokens(self) -> Dict[str, str]:
-        """Load persisted Urban VPN anonymous auth/security tokens (avoids 429 rate limits on restarts)."""
+        """Load persisted Urban VPN anonymous auth/security tokens (Postgres -> file -> VPN_AUTH_TOKEN env -> build seed)."""
         with self._lock:
             rec = None
             if self._pg is not None:
@@ -675,14 +749,43 @@ class VPNConfigStore:
                         rec = raw
                 except Exception:
                     pass
-            if not isinstance(rec, dict):
-                return {}
             out: Dict[str, str] = {}
-            for k in ("AUTH_ANONYMOUS_AUTH_TOKEN", "AUTH_ANONYMOUS_SECURITY_TOKEN"):
-                v = rec.get(k)
-                if isinstance(v, str) and v.strip():
-                    out[k] = v
-            return out
+            if isinstance(rec, dict):
+                for k in ("AUTH_ANONYMOUS_AUTH_TOKEN", "AUTH_ANONYMOUS_SECURITY_TOKEN"):
+                    v = rec.get(k)
+                    if isinstance(v, str) and v.strip():
+                        out[k] = v
+            if out.get("AUTH_ANONYMOUS_AUTH_TOKEN"):
+                return out
+
+            # Fallback 1: explicit VPN_AUTH_TOKEN env var (raw token or JSON)
+            env_tok = normalize_auth_token_json(self._env.get("VPN_AUTH_TOKEN"))
+            if env_tok:
+                return {"AUTH_ANONYMOUS_AUTH_TOKEN": env_tok}
+
+            # Fallback 2: build-time seed file inside unpacked extension dir
+            seed_candidates: List[Path] = []
+            explicit_ext = (self._env.get("VPN_EXTENSION_DIR") or "").strip()
+            if explicit_ext:
+                seed_candidates.append(Path(explicit_ext) / SEED_AUTH_FILENAME)
+            seed_candidates.append(Path("/opt/urban-vpn") / SEED_AUTH_FILENAME)
+            seed_candidates.append(self._data_dir / "urban-vpn" / SEED_AUTH_FILENAME)
+            for sf in seed_candidates:
+                if sf.is_file():
+                    try:
+                        sraw = json.loads(sf.read_text(encoding="utf-8"))
+                        if isinstance(sraw, dict) and sraw.get("AUTH_ANONYMOUS_AUTH_TOKEN"):
+                            return {"AUTH_ANONYMOUS_AUTH_TOKEN": str(sraw["AUTH_ANONYMOUS_AUTH_TOKEN"])}
+                    except Exception:
+                        pass
+            return {}
+
+    def save_raw_auth_token(self, raw_token: Any) -> bool:
+        """Validate & save a user/browser-supplied Urban VPN anonymous auth token to Postgres + disk."""
+        norm = normalize_auth_token_json(raw_token)
+        if not norm:
+            raise ValueError("Invalid Urban VPN auth token (expected token string or JSON object with 'value').")
+        return self.save_auth_tokens({"AUTH_ANONYMOUS_AUTH_TOKEN": norm})
 
     def save_auth_tokens(self, tokens: Mapping[str, Any]) -> bool:
         """Persist Urban VPN anonymous auth/security tokens in Postgres + local file (never exposed publicly)."""
@@ -897,6 +1000,23 @@ async ([targetName, targetCode, seedTokens]) => {
                     }
                 }
             } catch (e) {}
+        }
+
+        // If Urban VPN rate-limited anonymous registration (HTTP 429) on this Heroku AWS IP,
+        // stop immediately instead of hammering 429 again so the dashboard can auto-seed a token from the user's browser!
+        if (!tokOk && (tokHttp === 429 || directRegStatus === 429)) {
+            return {
+                ok: false,
+                active: false,
+                error: 'registration_rate_limited_429',
+                tok_ok: false,
+                tok_http: tokHttp,
+                reg_http: directRegStatus,
+                st0_conn: '',
+                locs_count: 0,
+                matched: '',
+                tokens: await readSavedTokens(),
+            };
         }
 
         const st0 = await sendPortMsg({ type: 'LocationProcessor.GetState' }, 5000);
@@ -1365,16 +1485,20 @@ def connect_urban_vpn_on_context(
             break
         time.sleep(0.25)
 
+    boot_url = f"chrome-extension://{resolved_id}/{URBAN_VPN_BOOT_PATH}"
     popup_url = f"chrome-extension://{resolved_id}/{URBAN_VPN_POPUP_PATH}"
     popup_page = None
     last_error = ""
+    rate_limited_429 = False
 
     try:
         _close_stray_urban_tabs(context, keep_page=keep_page)
+        # Open manifest.json first (has full chrome.runtime/storage/proxy APIs without Vue auto-firing
+        # duplicate App.SetupTokens calls before our persisted tokens are injected!).
         popup_page = context.new_page()
-        popup_page.goto(popup_url, wait_until="domcontentloaded", timeout=20000)
-        steps.append(f"opened_popup:{resolved_id}")
-        time.sleep(1.5)
+        popup_page.goto(boot_url, wait_until="domcontentloaded", timeout=20000)
+        steps.append(f"opened_ext:{resolved_id}")
+        time.sleep(1.0)
 
         connected_ok = False
 
@@ -1408,6 +1532,9 @@ def connect_urban_vpn_on_context(
                 f"st0={port_res.get('st0_conn', '')},locs={port_res.get('locs_count', 0)},"
                 f"match={port_res.get('matched', '')},err={err_str})"
             )
+            if err_str == "registration_rate_limited_429":
+                rate_limited_429 = True
+                break
             if port_res.get("active") or port_res.get("ok"):
                 # Confirm chrome.proxy stays active for 3.0s
                 time.sleep(3.0)
@@ -1420,9 +1547,11 @@ def connect_urban_vpn_on_context(
                 steps.append(f"m{p_try}:port_bounced")
             time.sleep(1.2)
 
-        # Strategy 2 (Fallback): Single-click Popup UI automation
-        if not connected_ok and time.monotonic() < started + timeout - 10.0:
+        # Strategy 2 (Fallback): Single-click Popup UI automation (skip when registration returned 429)
+        if not connected_ok and not rate_limited_429 and time.monotonic() < started + timeout - 10.0:
             try:
+                popup_page.goto(popup_url, wait_until="domcontentloaded", timeout=20000)
+                time.sleep(1.5)
                 ui_res = popup_page.evaluate(POPUP_UI_FALLBACK_JS, [candidates]) or {}
                 steps.append(f"ui_fallback:{ui_res}")
                 deadline = min(started + timeout, time.monotonic() + 16.0)

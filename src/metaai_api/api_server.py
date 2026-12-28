@@ -157,6 +157,11 @@ class VPNCountryRequest(BaseModel):
     connect_now: bool = True
 
 
+class VPNTokenRequest(BaseModel):
+    auth_token: Union[Dict[str, Any], str] = Field(..., description="Urban VPN anonymous auth token JSON or string.")
+    connect_now: bool = True
+
+
 class HealthResponse(BaseModel):
     ok: bool = True
     status: str
@@ -282,6 +287,7 @@ ADMIN_HTML = """<!doctype html>
     <div class="row">
       <button type="button" id="vpn-save-btn">Save &amp; Connect VPN</button>
       <button type="button" class="sec" id="vpn-reconnect-btn">Reconnect Now</button>
+      <button type="button" class="sec" id="vpn-seed-btn">Register Token from My Browser (Fix 429)</button>
       <button type="button" class="sec" id="vpn-status-btn">Check Live VPN IP</button>
       <button type="button" class="danger" id="vpn-disable-btn">Disable VPN</button>
     </div>
@@ -372,6 +378,10 @@ ADMIN_HTML = """<!doctype html>
       } else if (d.vpn_connected) {
         $('st-vpn').textContent = 'Connected (' + (d.vpn_country || d.vpn_sticky_country || 'VPN') + ')';
         $('st-vpn').className = 'v ok';
+      } else if (d.vpn_last_error && String(d.vpn_last_error).includes('429')) {
+        $('st-vpn').textContent = 'Needs 1-Click Token (429)';
+        $('st-vpn').className = 'v err';
+        show('vpn-msg', 'Heroku IP hit Urban VPN anonymous registration rate limit (HTTP 429). Click "Register Token from My Browser (Fix 429)" once — your browser registers a fresh token, saves it to Postgres permanently, and connects automatically!');
       } else {
         $('st-vpn').textContent = 'Connecting (' + (d.vpn_sticky_country || 'VPN') + ')...';
         $('st-vpn').className = 'v warn';
@@ -472,6 +482,30 @@ ADMIN_HTML = """<!doctype html>
     refreshHealth();
   };
 
+  async function registerTokenFromBrowserAndConnect() {
+    show('vpn-msg', 'Registering fresh Urban VPN token from your browser IP (bypasses Heroku 429) & saving to Postgres...');
+    const regResp = await fetch('https://api-pro.urban-vpn.com/rest/v1/registrations/clientApps/URBAN_VPN_BROWSER_EXTENSION/users/anonymous', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientApp: { name: 'URBAN_VPN_BROWSER_EXTENSION', browser: 'CHROME' } }),
+    });
+    if (!regResp.ok) {
+      show('vpn-msg', 'Browser token registration failed (HTTP ' + regResp.status + '). Try again in a minute or set VPN_AUTH_TOKEN.');
+      return null;
+    }
+    const authToken = await regResp.json();
+    show('vpn-msg', 'Fresh token registered! Saving to Heroku Postgres & connecting Urban VPN (~10-15s)...');
+    const saveResp = await fetch('/api/vpn/token', {
+      method: 'POST',
+      headers: headers(true),
+      body: JSON.stringify({ auth_token: authToken, connect_now: true }),
+    });
+    const saveData = await saveResp.json().catch(() => ({}));
+    show('vpn-msg', 'HTTP ' + saveResp.status + '\\n' + JSON.stringify(saveData, null, 2));
+    refreshHealth();
+    return saveData;
+  }
+
   $('vpn-save-btn').onclick = async () => {
     const btn = $('vpn-save-btn');
     const country = ($('vpn-custom').value.trim() || $('vpn-select').value.trim());
@@ -488,6 +522,11 @@ ADMIN_HTML = """<!doctype html>
         body: JSON.stringify({ country, connect_now: true }),
       });
       const d = await r.json().catch(() => ({}));
+      const errMsg = String((d && d.connect && d.connect.error) || d.error || '');
+      if (r.ok && errMsg.includes('429')) {
+        await registerTokenFromBrowserAndConnect();
+        return;
+      }
       show('vpn-msg', 'HTTP ' + r.status + '\\n' + JSON.stringify(d, null, 2));
       refreshHealth();
     } finally {
@@ -502,8 +541,25 @@ ADMIN_HTML = """<!doctype html>
     try {
       const r = await fetch('/api/vpn/reconnect', { method: 'POST', headers: headers(false) });
       const d = await r.json().catch(() => ({}));
+      const errMsg = String((d && d.error) || '');
+      if (r.ok && errMsg.includes('429')) {
+        await registerTokenFromBrowserAndConnect();
+        return;
+      }
       show('vpn-msg', 'HTTP ' + r.status + '\\n' + JSON.stringify(d, null, 2));
       refreshHealth();
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('vpn-seed-btn').onclick = async () => {
+    const btn = $('vpn-seed-btn');
+    btn.disabled = true;
+    try {
+      await registerTokenFromBrowserAndConnect();
+    } catch (err) {
+      show('vpn-msg', 'Error registering token from browser: ' + err.message);
     } finally {
       btn.disabled = false;
     }
@@ -1090,6 +1146,19 @@ def create_app(
     async def vpn_reconnect(_=Depends(verify_api_key)):
         try:
             return await asyncio.to_thread(browser_worker.reconnect_vpn)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    @app.post("/api/vpn/token")
+    async def vpn_set_token(req: VPNTokenRequest, _=Depends(verify_api_key)):
+        try:
+            return await asyncio.to_thread(
+                browser_worker.set_vpn_auth_token,
+                req.auth_token,
+                connect_now=req.connect_now,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc))
 
