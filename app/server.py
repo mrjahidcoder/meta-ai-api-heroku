@@ -61,7 +61,7 @@ from session_store import (
 )
 from vpn_manager import UrbanVPNManager
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 NOVNC_BACKEND = os.getenv("NOVNC_BACKEND", "http://127.0.0.1:6080").rstrip("/")
 CDP_URL = os.getenv("CDP_URL", "http://127.0.0.1:9222").strip()
@@ -1274,7 +1274,7 @@ def vpn_set_country(req: VPNCountryRequest, _=Depends(verify_api_key)):
         return res
 
     try:
-        return _executor.submit(_do).result(timeout=65)
+        return _executor.submit(_do).result(timeout=85)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -1290,7 +1290,7 @@ def vpn_reconnect(reload_meta_ai: bool = True, _=Depends(verify_api_key)):
         return res
 
     try:
-        return _executor.submit(_do).result(timeout=65)
+        return _executor.submit(_do).result(timeout=85)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

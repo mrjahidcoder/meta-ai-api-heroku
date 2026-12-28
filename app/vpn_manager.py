@@ -854,6 +854,232 @@ _POPUP_PICK_OPTION_JS = r"""
 }
 """
 
+_POPUP_DIRECT_CONNECT_JS = r"""
+(async (targetName, targetCode) => {
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.connect) {
+        return { ok: false, active: false, error: 'no_chrome_runtime' };
+    }
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    // Mirror Urban VPN's own LuigiPort.establish(): retry chrome.runtime.connect
+    // until the service worker responds with Port.Greeting (handles slow SW wake-up on Heroku).
+    const establishPort = async (maxAttempts = 22) => {
+        for (let i = 0; i < maxAttempts; i++) {
+            const portName = 'autoconnect-' + Date.now() + '-' + i;
+            let port;
+            try {
+                port = chrome.runtime.connect({ name: portName });
+            } catch (e) {
+                await sleep(150);
+                continue;
+            }
+            const greeted = await new Promise((resolve) => {
+                let settled = false;
+                const done = (v) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(t);
+                    try { port.onMessage.removeListener(onMsg); } catch (e) {}
+                    try { port.onDisconnect.removeListener(onDisc); } catch (e) {}
+                    resolve(v);
+                };
+                const onMsg = (msg) => {
+                    if (msg && msg.message && msg.message.type && String(msg.message.type).toLowerCase().includes('greet')) {
+                        done(true);
+                    }
+                };
+                const onDisc = () => done(false);
+                port.onMessage.addListener(onMsg);
+                port.onDisconnect.addListener(onDisc);
+                const t = setTimeout(() => done(false), 160);
+            });
+            if (greeted) return { port, portName };
+            try { port.disconnect(); } catch (e) {}
+            await sleep(80);
+        }
+        return null;
+    };
+
+    const established = await establishPort(22);
+    if (!established) {
+        return { ok: false, active: false, error: 'sw_port_no_greeting' };
+    }
+
+    const { port, portName } = established;
+    const waiters = new Map();
+    let portAlive = true;
+
+    port.onMessage.addListener((msg) => {
+        if (msg && msg.id && waiters.has(msg.id) && msg.message && msg.message.type === 'PortResponse') {
+            const w = waiters.get(msg.id);
+            waiters.delete(msg.id);
+            w({ ok: true, payload: msg.message.payload });
+        }
+    });
+    port.onDisconnect.addListener(() => {
+        portAlive = false;
+        for (const [, w] of waiters.entries()) {
+            w({ ok: false, error: 'port_disconnected' });
+        }
+        waiters.clear();
+    });
+
+    const sendPortMsg = (message, timeoutMs = 22000) => new Promise((resolve) => {
+        if (!portAlive) {
+            resolve({ ok: false, error: 'port_closed' });
+            return;
+        }
+        const reqId = 'req-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+        let done = false;
+        const finish = (val) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            waiters.delete(reqId);
+            resolve(val);
+        };
+        const timer = setTimeout(() => finish({ ok: false, error: 'port_timeout' }), timeoutMs);
+        waiters.set(reqId, finish);
+        try {
+            port.postMessage({ id: reqId, port: portName, sender: 'Port', message });
+        } catch (e) {
+            finish({ ok: false, error: String(e) });
+        }
+    });
+
+    const getProxyActive = async () => {
+        try {
+            if (typeof chrome !== 'undefined' && chrome.proxy && chrome.proxy.settings) {
+                const p = await new Promise((r) => chrome.proxy.settings.get({}, r));
+                const mode = String((p && p.value && p.value.mode) || '');
+                const ctrl = String((p && p.levelOfControl) || '');
+                return (
+                    (mode === 'fixed_servers' || mode === 'pac_script') &&
+                    (ctrl === 'controlled_by_this_extension' || ctrl === 'controlled_by_other_extensions')
+                );
+            }
+        } catch (e) {}
+        return false;
+    };
+
+    try {
+        const st0 = await sendPortMsg({ type: 'LocationProcessor.GetState' }, 5000);
+        const curConn = String((st0 && st0.payload && st0.payload.connection) || '').toUpperCase();
+        if (curConn === 'CONNECTING' || curConn === 'DISCONNECTING') {
+            await sendPortMsg({ type: 'LocationProcessor.Abort' }, 4000);
+            await sleep(600);
+        }
+
+        // Call App.InitPopup to (1) check consent policy & (2) obtain exact {code, provider, type}
+        // Urban VPN finalizeRequired() returns { process, status, fields: { locations: { value: [...] }, hasPolicyAnswer: { value: bool } } }.
+        const wantCode = String(targetCode || '').trim().toUpperCase();
+        const wantName = String(targetName || '').trim().toLowerCase();
+        let matchedLoc = null;
+        let locsCount = 0;
+        let policyAgreed = false;
+
+        try {
+            const initResp = await sendPortMsg({ type: 'App.InitPopup' }, 10000);
+            const p = (initResp && initResp.payload) || {};
+            const fields = (p && p.fields) || {};
+            if (fields.hasPolicyAnswer && fields.hasPolicyAnswer.value === false) {
+                await sendPortMsg({ type: 'Policy.SetAgree' }, 3000);
+                policyAgreed = true;
+                await sleep(300);
+            }
+            const rawLocs =
+                (fields.locations && Array.isArray(fields.locations.value) && fields.locations.value) ||
+                (Array.isArray(p.locations) && p.locations) ||
+                (Array.isArray(fields.locations) && fields.locations) ||
+                [];
+            locsCount = rawLocs.length;
+            for (const loc of rawLocs) {
+                if (!loc || typeof loc !== 'object') continue;
+                const lc = String(loc.code || '').trim();
+                const ln = String(loc.name || '').trim().toLowerCase();
+                if (
+                    (wantCode && lc.toUpperCase() === wantCode) ||
+                    (wantName && (ln === wantName || ln.startsWith(wantName)))
+                ) {
+                    matchedLoc = {
+                        code: lc || wantCode,
+                        provider: loc.provider || 'GENERIC',
+                        type: loc.type || 'ACCESSIBLE',
+                    };
+                    break;
+                }
+            }
+        } catch (e) {}
+
+        const candidates = [];
+        if (matchedLoc) {
+            candidates.push({
+                code: matchedLoc.code,
+                provider: matchedLoc.provider || 'GENERIC',
+                type: 'ACCESSIBLE',
+            });
+            if (matchedLoc.type && matchedLoc.type !== 'ACCESSIBLE') {
+                candidates.push(matchedLoc);
+            }
+        } else if (wantCode) {
+            candidates.push({ code: wantCode, provider: 'GENERIC', type: 'ACCESSIBLE' });
+        }
+
+        if (candidates.length === 0) {
+            return {
+                ok: false,
+                active: false,
+                error: 'no_country_code',
+                st0_conn: curConn,
+                locs_count: locsCount,
+            };
+        }
+
+        const attempts = [];
+        for (const locObj of candidates) {
+            const resp = await sendPortMsg({
+                type: 'LocationProcessor.Connect',
+                payload: {
+                    location: locObj,
+                    excludedProviders: ['NETWORK_CONNECTION_PROVIDER', 'INTERNET_CONNECTION_PROVIDER'],
+                },
+            }, 22000);
+            const active = await getProxyActive();
+            attempts.push({ loc: locObj, ok: resp.ok, payload: resp.payload, error: resp.error || '', active });
+            if (active || (resp && resp.ok && resp.payload === true)) {
+                return {
+                    ok: true,
+                    active,
+                    loc: locObj,
+                    st0_conn: curConn,
+                    locs_count: locsCount,
+                    matched: matchedLoc ? matchedLoc.code : '',
+                    policy_agreed: policyAgreed,
+                    resp_payload: resp.payload,
+                    attempts,
+                };
+            }
+            await sleep(600);
+        }
+
+        const lastAtt = attempts[attempts.length - 1] || {};
+        return {
+            ok: false,
+            active: await getProxyActive(),
+            error: lastAtt.error || (lastAtt.payload === false ? 'connect_returned_false' : 'proxy_not_active'),
+            st0_conn: curConn,
+            locs_count: locsCount,
+            matched: matchedLoc ? matchedLoc.code : '',
+            policy_agreed: policyAgreed,
+            attempts,
+        };
+    } finally {
+        try { port.disconnect(); } catch (e) {}
+    }
+})
+"""
+
 _POPUP_CLICK_PLAY_JS = r"""
 (() => {
     const isVis = (el) => {
@@ -1237,7 +1463,7 @@ class UrbanVPNManager:
         country_name: str,
         country_code: str = "",
         *,
-        timeout: float = 55.0,
+        timeout: float = 65.0,
         force_reconnect: bool = False,
     ) -> Dict[str, Any]:
         """Open Urban VPN popup via CDP, select ANY target country, connect, verify proxy + IP, and close popup."""
@@ -1324,47 +1550,105 @@ class UrbanVPNManager:
             except Exception:
                 pass
 
-            def eval_popup(expr: str, *, await_promise: bool = False, user_gesture: bool = False) -> Any:
+            def eval_popup(expr: str, *, await_promise: bool = False, user_gesture: bool = False, timeout_s: float = 10.0) -> Any:
                 return browser_cdp.eval_js(
                     expr,
-                    timeout=8.0,
+                    timeout=timeout_s,
                     await_promise=await_promise,
                     user_gesture=user_gesture,
                     session_id=popup_sid,
                 )
 
-            # 1. Wait for Vue popup mount & dismiss any welcome/consent/retry/interstitial screens
-            mount_deadline = time.monotonic() + 18.0
-            while time.monotonic() < mount_deadline:
-                last_ui = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
-                if last_ui.get("has_play_button") or last_ui.get("has_location_view"):
-                    steps.append(f"main_ui_visible:loc={last_ui.get('location_name', '')}")
-                    break
-                if last_ui.get("ready"):
-                    dis = eval_popup(_POPUP_DISMISS_CONSENT_JS, user_gesture=True) or {}
-                    act = dis.get("action")
-                    if act == "main_ready":
-                        steps.append("main_ui_visible")
-                        break
-                    if act in ("clicked", "dismissed", "clicked_close"):
-                        steps.append(f"consent:{act}:{dis.get('label', '')}")
-                        time.sleep(1.0)
-                        continue
-                time.sleep(0.5)
-
-            # Give Urban VPN's chrome.runtime.onStartup handler enough time to finish resetting
-            # stale state after Chrome restarts before clicking Play.
-            time.sleep(2.2 if force_reconnect else 1.2)
+            # Give the newly created chrome-extension:// tab a moment to commit and let Urban VPN's
+            # chrome.runtime.onStartup finish resetting stale state after Chrome restarts.
+            time.sleep(2.5 if force_reconnect else 1.2)
 
             connected_ok = False
-            for attempt in range(1, 4):
-                last_ui = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
+
+            # Strategy 1 (Primary): Direct official MarioPort LocationProcessor.Connect call.
+            # Talks straight to Urban VPN's service worker — does NOT wait for slow Vue DOM mount,
+            # auto-accepts Policy.SetAgree if needed, resolves exact {code, provider, type} from
+            # App.InitPopup, and connects ANY country with zero UI clicking or double-click bugs.
+            if ccode or target_label:
+                for p_try in range(1, 3):
+                    if p_try > 1 and time.monotonic() > started + timeout - 10.0:
+                        break
+                    try:
+                        port_res = eval_popup(
+                            f"({_POPUP_DIRECT_CONNECT_JS})({json.dumps(target_label)}, {json.dumps(ccode)})",
+                            await_promise=True,
+                            user_gesture=True,
+                            timeout_s=36.0,
+                        ) or {}
+                    except Exception as pe:
+                        steps.append(f"m{p_try}:port_err:{str(pe)[:80]}")
+                        time.sleep(1.2)
+                        continue
+                    steps.append(
+                        f"m{p_try}:port(ok={port_res.get('ok')},active={port_res.get('active')},"
+                        f"st0={port_res.get('st0_conn', '')},locs={port_res.get('locs_count', 0)},"
+                        f"match={port_res.get('matched', '')},err={port_res.get('error', '')})"
+                    )
+                    if port_res.get("active") or port_res.get("ok"):
+                        # Confirm proxy stays active for 3.0s (not reset by onStartup or node bounce)
+                        time.sleep(3.0)
+                        try:
+                            st_chk = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
+                        except Exception:
+                            st_chk = {}
+                        last_ui = st_chk
+                        if st_chk.get("connected_any"):
+                            connected_ok = True
+                            steps.append(f"m{p_try}:port_connected_stable")
+                            break
+                        steps.append(f"m{p_try}:port_bounced")
+                    time.sleep(1.2)
+
+            # Strategy 2 (Fallback): Wait for Vue popup UI mount, dismiss consent, and perform
+            # strictly ONE Play click per attempt (ONLY if MarioPort did not already connect).
+            if not connected_ok:
+                mount_deadline = min(started + timeout - 8.0, time.monotonic() + 14.0)
+                while time.monotonic() < mount_deadline:
+                    try:
+                        last_ui = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
+                    except Exception as eval_err:
+                        steps.append(f"mount_retry:{str(eval_err)[:60]}")
+                        time.sleep(0.7)
+                        continue
+                    if last_ui.get("has_play_button") or last_ui.get("has_location_view"):
+                        steps.append(f"main_ui_visible:loc={last_ui.get('location_name', '')}")
+                        break
+                    if last_ui.get("ready"):
+                        try:
+                            dis = eval_popup(_POPUP_DISMISS_CONSENT_JS, user_gesture=True) or {}
+                        except Exception:
+                            time.sleep(0.7)
+                            continue
+                        act = dis.get("action")
+                        if act == "main_ready":
+                            steps.append("main_ui_visible")
+                            break
+                        if act in ("clicked", "dismissed", "clicked_close"):
+                            steps.append(f"consent:{act}:{dis.get('label', '')}")
+                            time.sleep(1.0)
+                            continue
+                    time.sleep(0.5)
+
+            for attempt in range(1, 3):
+                if connected_ok:
+                    break
+                try:
+                    last_ui = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
+                except Exception as ue:
+                    steps.append(f"a{attempt}:inspect_err:{str(ue)[:60]}")
+                    time.sleep(1.0)
+                    continue
                 cur_loc_name = str(last_ui.get("location_name") or "").strip()
                 cur_loc_code = str(last_ui.get("storage_loc_code") or "").strip()
 
                 # Already connected to the right country?
                 if last_ui.get("connected_any") and _countries_match(cur_loc_name, cur_loc_code, target_label, ccode):
-                    time.sleep(2.0)
+                    time.sleep(2.5)
                     st_chk = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
                     last_ui = st_chk
                     if st_chk.get("connected_any"):
@@ -1372,7 +1656,7 @@ class UrbanVPNManager:
                         steps.append(f"a{attempt}:already_connected_stable")
                         break
 
-                # 2. Select target country if not already selected in Urban VPN UI
+                # Select target country if not already selected in Urban VPN UI
                 already_selected = bool(cur_loc_name and _countries_match(cur_loc_name, cur_loc_code, target_label, ccode))
                 if not already_selected:
                     opened = eval_popup(_POPUP_OPEN_SELECTOR_JS, user_gesture=True) or {}
@@ -1415,35 +1699,33 @@ class UrbanVPNManager:
                             continue
                         raise RuntimeError(f"Country '{target_label}' not found or unavailable in Urban VPN location list.")
 
-                    time.sleep(2.0)
+                    time.sleep(2.5)
                 else:
                     steps.append(f"a{attempt}:location_already_selected:{cur_loc_name}")
 
-                # 3. Click Play/Connect button (use JS click, plus real CDP mouse click if still idle)
+                # Single Play click per attempt (attempt 1: JS click; attempt 2: real CDP mouse click)
                 st_before = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
                 if not st_before.get("connected_any") and not st_before.get("is_loading"):
-                    play_res = eval_popup(_POPUP_CLICK_PLAY_JS, user_gesture=True) or {}
-                    steps.append(f"a{attempt}:play_js:{play_res}")
-                    time.sleep(1.0)
-                    st_after = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
-                    if (
-                        not st_after.get("connected_any")
-                        and not st_after.get("is_loading")
-                        and isinstance(st_after.get("play_rect"), dict)
-                    ):
-                        px, py = st_after["play_rect"]["x"], st_after["play_rect"]["y"]
-                        try:
-                            self._cdp_mouse_click(browser_cdp, popup_sid, px, py)
-                            steps.append(f"a{attempt}:play_mouse:{px},{py}")
-                        except Exception as me:
-                            steps.append(f"a{attempt}:play_mouse_err:{me}")
+                    if attempt == 1:
+                        play_res = eval_popup(_POPUP_CLICK_PLAY_JS, user_gesture=True) or {}
+                        steps.append(f"a{attempt}:play_js:{play_res}")
+                    elif isinstance(st_before.get("play_rect"), dict):
+                        px, py = st_before["play_rect"]["x"], st_before["play_rect"]["y"]
+                        self._cdp_mouse_click(browser_cdp, popup_sid, px, py)
+                        steps.append(f"a{attempt}:play_mouse:{px},{py}")
+                    else:
+                        play_res = eval_popup(_POPUP_CLICK_PLAY_JS, user_gesture=True) or {}
+                        steps.append(f"a{attempt}:play_js_fallback:{play_res}")
 
-                # 4. Wait until Urban VPN finishes connecting — verify via live chrome.proxy.settings,
-                #    plus a 3.0s stability check so first-click bounces or onStartup resets are retried.
-                conn_deadline = min(started + timeout, time.monotonic() + 20.0)
+                # Wait up to 16s for live chrome.proxy.settings active + 3.0s stability check
+                conn_deadline = min(started + timeout, time.monotonic() + 16.0)
                 attempt_connected = False
                 while time.monotonic() < conn_deadline:
-                    st = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
+                    try:
+                        st = eval_popup(_POPUP_INSPECT_JS, await_promise=True) or {}
+                    except Exception:
+                        time.sleep(1.0)
+                        continue
                     last_ui = st
                     if st.get("connected_any"):
                         time.sleep(3.0)
@@ -1468,8 +1750,8 @@ class UrbanVPNManager:
                 if attempt_connected:
                     connected_ok = True
                     break
-                if attempt < 3 and time.monotonic() < started + timeout - 5.0:
-                    time.sleep(1.2)
+                if attempt < 2 and time.monotonic() < started + timeout - 5.0:
+                    time.sleep(1.5)
 
             # 5. Verify live proxy + exit IP via extension service worker
             live = self.inspect_live_state(check_ip=True)
@@ -1569,7 +1851,7 @@ class UrbanVPNManager:
             file=sys.stderr,
             flush=True,
         )
-        return self.connect_to_country(target_country, target_code, timeout=55.0, force_reconnect=True)
+        return self.connect_to_country(target_country, target_code, timeout=65.0, force_reconnect=True)
 
     def periodic_tick(
         self,
@@ -1725,6 +2007,8 @@ class UrbanVPNManager:
 
     def health_summary(self) -> Dict[str, Any]:
         with self._lock:
+            last_rec = self._last_reconnect_result or {}
+            steps_list = last_rec.get("steps") or []
             return {
                 "extensions_enabled": os.getenv("CHROME_DISABLE_EXTENSIONS", "0").strip() != "1",
                 "vpn_auto_reconnect": self.auto_reconnect,
@@ -1733,6 +2017,9 @@ class UrbanVPNManager:
                 "vpn_country_code": self._live.get("current_country_code") or "",
                 "vpn_sticky_country": self._state.get("target_country") if self._state.get("sticky_enabled") else "",
                 "vpn_sticky_country_code": self._state.get("target_country_code") if self._state.get("sticky_enabled") else "",
+                "vpn_last_step": str(steps_list[-1]) if steps_list else "",
+                "vpn_last_error": str(last_rec.get("error") or ""),
+                "vpn_steps": [str(s) for s in steps_list[-6:]],
             }
 
 
