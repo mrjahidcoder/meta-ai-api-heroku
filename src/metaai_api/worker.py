@@ -325,6 +325,7 @@ class BrowserWorker:
                     headed=self.headed,
                     backend=self.backend_preference,
                     vpn_config=vpn_cfg if vpn_cfg.get("enabled") else None,
+                    vpn_store=self.vpn_store,
                 )
                 # Hand off already-connected boot VPN browser so first request has zero VPN wait!
                 if (
@@ -948,6 +949,7 @@ class BrowserWorker:
             cookies={},
             headed=self.headed,
             vpn_config={"enabled": True, "country": target_country, "country_code": target_code},
+            vpn_store=self.vpn_store,
         )
         warm.setup(navigate_to_meta=False)
         self._vpn_warmup_backend = warm

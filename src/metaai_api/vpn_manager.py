@@ -47,6 +47,7 @@ URBAN_VPN_CRX_URL = (
     f"&x=id%3D{URBAN_VPN_EXT_ID}%26uc"
 )
 VPN_KV_KEY = "metaai_vpn_config"
+VPN_AUTH_KV_KEY = "metaai_vpn_auth"
 
 COUNTRY_CODE_TO_NAME: Dict[str, str] = {
     "AE": "United Arab Emirates",
@@ -504,6 +505,7 @@ class VPNConfigStore:
         raw_dir = data_dir or self._env.get("DATA_DIR") or os.path.join(tempfile.gettempdir(), "metaai-data")
         self._data_dir = Path(raw_dir)
         self._file_path = self._data_dir / "vpn.json"
+        self._auth_file_path = self._data_dir / "vpn_auth.json"
         self._pg = pg_kv
         self._backend_name = "postgres" if pg_kv is not None else "file"
 
@@ -657,18 +659,90 @@ class VPNConfigStore:
             self._saved_record = None
         return self.get_active()
 
+    def load_auth_tokens(self) -> Dict[str, str]:
+        """Load persisted Urban VPN anonymous auth/security tokens (avoids 429 rate limits on restarts)."""
+        with self._lock:
+            rec = None
+            if self._pg is not None:
+                try:
+                    rec = self._pg.get(VPN_AUTH_KV_KEY)
+                except Exception as exc:
+                    logger.debug("[vpn-store] Failed loading VPN auth tokens from Postgres: %s", exc)
+            if rec is None and self._auth_file_path.exists():
+                try:
+                    raw = json.loads(self._auth_file_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        rec = raw
+                except Exception:
+                    pass
+            if not isinstance(rec, dict):
+                return {}
+            out: Dict[str, str] = {}
+            for k in ("AUTH_ANONYMOUS_AUTH_TOKEN", "AUTH_ANONYMOUS_SECURITY_TOKEN"):
+                v = rec.get(k)
+                if isinstance(v, str) and v.strip():
+                    out[k] = v
+            return out
+
+    def save_auth_tokens(self, tokens: Mapping[str, Any]) -> bool:
+        """Persist Urban VPN anonymous auth/security tokens in Postgres + local file (never exposed publicly)."""
+        clean: Dict[str, Any] = {}
+        for k in ("AUTH_ANONYMOUS_AUTH_TOKEN", "AUTH_ANONYMOUS_SECURITY_TOKEN"):
+            v = tokens.get(k) if isinstance(tokens, Mapping) else None
+            if isinstance(v, str) and v.strip():
+                clean[k] = v
+            elif isinstance(v, dict) and v:
+                clean[k] = json.dumps(v)
+        if not clean.get("AUTH_ANONYMOUS_AUTH_TOKEN"):
+            return False
+        clean["updated_at"] = int(time.time())
+        with self._lock:
+            if self._pg is not None:
+                try:
+                    self._pg.set(VPN_AUTH_KV_KEY, clean)
+                except Exception as exc:
+                    logger.warning("[vpn-store] Failed saving VPN auth tokens to Postgres: %s", exc)
+            try:
+                self._data_dir.mkdir(parents=True, exist_ok=True)
+                tmp = self._auth_file_path.with_suffix(f".{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(clean), encoding="utf-8")
+                os.replace(tmp, self._auth_file_path)
+            except Exception:
+                pass
+        return True
+
 
 # ================================================================
 # Urban VPN Headless Automation Scripts (Verified on Urban VPN v5.16.0)
 # ================================================================
 
 DIRECT_CONNECT_JS = r"""
-async ([targetName, targetCode]) => {
+async ([targetName, targetCode, seedTokens]) => {
     if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.connect) {
         return { ok: false, active: false, error: 'no_chrome_runtime' };
     }
 
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    // Restore persisted Urban VPN anonymous auth/security tokens before booting AuthSetupManager
+    // so Heroku dyno restarts reuse the existing account instead of hitting 429 rate limits!
+    try {
+        if (seedTokens && typeof seedTokens === 'object' && chrome.storage && chrome.storage.local) {
+            const existing = await new Promise((r) =>
+                chrome.storage.local.get(['AUTH_ANONYMOUS_AUTH_TOKEN', 'AUTH_ANONYMOUS_SECURITY_TOKEN'], r)
+            );
+            const toSet = {};
+            if (!existing.AUTH_ANONYMOUS_AUTH_TOKEN && seedTokens.AUTH_ANONYMOUS_AUTH_TOKEN) {
+                toSet.AUTH_ANONYMOUS_AUTH_TOKEN = String(seedTokens.AUTH_ANONYMOUS_AUTH_TOKEN);
+            }
+            if (!existing.AUTH_ANONYMOUS_SECURITY_TOKEN && seedTokens.AUTH_ANONYMOUS_SECURITY_TOKEN) {
+                toSet.AUTH_ANONYMOUS_SECURITY_TOKEN = String(seedTokens.AUTH_ANONYMOUS_SECURITY_TOKEN);
+            }
+            if (Object.keys(toSet).length > 0) {
+                await new Promise((r) => chrome.storage.local.set(toSet, r));
+            }
+        }
+    } catch (e) {}
 
     // Mirror Urban VPN's own LuigiPort.establish(): retry chrome.runtime.connect
     // until the service worker responds with Port.Greeting (handles slow SW wake-up on Heroku).
@@ -771,7 +845,60 @@ async ([targetName, targetCode]) => {
         return false;
     };
 
+    const readSavedTokens = async () => {
+        try {
+            if (chrome.storage && chrome.storage.local) {
+                const st = await new Promise((r) =>
+                    chrome.storage.local.get(['AUTH_ANONYMOUS_AUTH_TOKEN', 'AUTH_ANONYMOUS_SECURITY_TOKEN'], r)
+                );
+                const out = {};
+                if (typeof st.AUTH_ANONYMOUS_AUTH_TOKEN === 'string' && st.AUTH_ANONYMOUS_AUTH_TOKEN) {
+                    out.AUTH_ANONYMOUS_AUTH_TOKEN = st.AUTH_ANONYMOUS_AUTH_TOKEN;
+                }
+                if (typeof st.AUTH_ANONYMOUS_SECURITY_TOKEN === 'string' && st.AUTH_ANONYMOUS_SECURITY_TOKEN) {
+                    out.AUTH_ANONYMOUS_SECURITY_TOKEN = st.AUTH_ANONYMOUS_SECURITY_TOKEN;
+                }
+                return out;
+            }
+        } catch (e) {}
+        return {};
+    };
+
     try {
+        // STEP 1 (CRUCIAL): Call App.SetupTokens FIRST so BootManager runs setupAuthToken() +
+        // setupSecurityToken() + httpInterceptor.setup() (required before App.InitPopup & Connect!).
+        let tokResp = await sendPortMsg({ type: 'App.SetupTokens' }, 15000);
+        let tokOk = Boolean(tokResp && tokResp.ok && tokResp.payload && tokResp.payload.success);
+        let tokHttp = (tokResp && tokResp.payload && tokResp.payload.httpInfo && tokResp.payload.httpInfo.httpStatus) || 0;
+        let directRegStatus = 0;
+
+        if (!tokOk) {
+            // Urban VPN's fallback domain (api-pro.falais.com) frequently returns HTTP 429 on shared
+            // datacenter/Heroku IPs while its primary endpoint (api-pro.urban-vpn.com) returns HTTP 200!
+            try {
+                const regUrl = 'https://api-pro.urban-vpn.com/rest/v1/registrations/clientApps/URBAN_VPN_BROWSER_EXTENSION/users/anonymous';
+                const rr = await fetch(regUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        clientApp: { name: 'URBAN_VPN_BROWSER_EXTENSION', browser: 'CHROME' },
+                    }),
+                });
+                directRegStatus = rr.status;
+                if (rr.ok) {
+                    const authObj = await rr.json();
+                    if (authObj && authObj.value && chrome.storage && chrome.storage.local) {
+                        await new Promise((r) =>
+                            chrome.storage.local.set({ AUTH_ANONYMOUS_AUTH_TOKEN: JSON.stringify(authObj) }, r)
+                        );
+                        tokResp = await sendPortMsg({ type: 'App.SetupTokens' }, 15000);
+                        tokOk = Boolean(tokResp && tokResp.ok && tokResp.payload && tokResp.payload.success);
+                        tokHttp = (tokResp && tokResp.payload && tokResp.payload.httpInfo && tokResp.payload.httpInfo.httpStatus) || 0;
+                    }
+                }
+            } catch (e) {}
+        }
+
         const st0 = await sendPortMsg({ type: 'LocationProcessor.GetState' }, 5000);
         const curConn = String((st0 && st0.payload && st0.payload.connection) || '').toUpperCase();
         if (curConn === 'CONNECTING' || curConn === 'DISCONNECTING') {
@@ -786,11 +913,11 @@ async ([targetName, targetCode]) => {
         let policyAgreed = false;
 
         try {
-            const initResp = await sendPortMsg({ type: 'App.InitPopup' }, 12000);
+            const initResp = await sendPortMsg({ type: 'App.InitPopup' }, 15000);
             const p = (initResp && initResp.payload) || {};
             const fields = (p && p.fields) || {};
             if (fields.hasPolicyAnswer && fields.hasPolicyAnswer.value === false) {
-                await sendPortMsg({ type: 'Policy.SetAgree' }, 3000);
+                await sendPortMsg({ type: 'Policy.SetAgree' }, 4000);
                 policyAgreed = true;
                 await sleep(300);
             }
@@ -832,13 +959,19 @@ async ([targetName, targetCode]) => {
             candidates.push({ code: wantCode, provider: 'GENERIC', type: 'ACCESSIBLE' });
         }
 
+        const freshTokens = await readSavedTokens();
+
         if (candidates.length === 0) {
             return {
                 ok: false,
                 active: false,
                 error: 'no_country_code',
+                tok_ok: tokOk,
+                tok_http: tokHttp,
+                reg_http: directRegStatus,
                 st0_conn: curConn,
                 locs_count: locsCount,
+                tokens: freshTokens,
             };
         }
 
@@ -850,7 +983,7 @@ async ([targetName, targetCode]) => {
                     location: locObj,
                     excludedProviders: ['NETWORK_CONNECTION_PROVIDER', 'INTERNET_CONNECTION_PROVIDER'],
                 },
-            }, 22000);
+            }, 24000);
             const active = await getProxyActive();
             attempts.push({ loc: locObj, ok: resp.ok, payload: resp.payload, error: resp.error || '', active });
             if (active || (resp && resp.ok && resp.payload === true)) {
@@ -858,11 +991,15 @@ async ([targetName, targetCode]) => {
                     ok: true,
                     active,
                     loc: locObj,
+                    tok_ok: tokOk,
+                    tok_http: tokHttp,
+                    reg_http: directRegStatus,
                     st0_conn: curConn,
                     locs_count: locsCount,
                     matched: matchedLoc ? matchedLoc.code : '',
                     policy_agreed: policyAgreed,
                     resp_payload: resp.payload,
+                    tokens: await readSavedTokens(),
                     attempts,
                 };
             }
@@ -874,10 +1011,14 @@ async ([targetName, targetCode]) => {
             ok: false,
             active: await getProxyActive(),
             error: lastAtt.error || (lastAtt.payload === false ? 'connect_returned_false' : 'proxy_not_active'),
+            tok_ok: tokOk,
+            tok_http: tokHttp,
+            reg_http: directRegStatus,
             st0_conn: curConn,
             locs_count: locsCount,
             matched: matchedLoc ? matchedLoc.code : '',
             policy_agreed: policyAgreed,
+            tokens: await readSavedTokens(),
             attempts,
         };
     } finally {
@@ -1198,6 +1339,7 @@ def connect_urban_vpn_on_context(
     ext_id: str = URBAN_VPN_EXT_ID,
     keep_page: Optional[Any] = None,
     timeout: float = 65.0,
+    vpn_store: Optional[VPNConfigStore] = None,
 ) -> Dict[str, Any]:
     """Connect Urban VPN inside a Playwright persistent BrowserContext to ANY country."""
     cname, ccode = normalize_country(country_name, country_code)
@@ -1205,6 +1347,13 @@ def connect_urban_vpn_on_context(
     candidates = search_candidates_for_country(target_label, ccode)
     started = time.monotonic()
     steps: List[str] = []
+
+    seed_tokens: Dict[str, str] = {}
+    if vpn_store is not None:
+        try:
+            seed_tokens = vpn_store.load_auth_tokens()
+        except Exception:
+            seed_tokens = {}
 
     # Wait briefly for Urban VPN's MV3 service worker to register on fresh boot
     resolved_id = _detect_extension_id(context, ext_id)
@@ -1229,23 +1378,33 @@ def connect_urban_vpn_on_context(
 
         connected_ok = False
 
-        # Strategy 1 (Primary): Direct official MarioPort LocationProcessor.Connect
+        # Strategy 1 (Primary): Direct official MarioPort App.SetupTokens + LocationProcessor.Connect
         for p_try in range(1, 3):
             if p_try > 1 and time.monotonic() > started + timeout - 12.0:
                 break
             try:
-                port_res = popup_page.evaluate(DIRECT_CONNECT_JS, [target_label, ccode]) or {}
+                port_res = popup_page.evaluate(DIRECT_CONNECT_JS, [target_label, ccode, seed_tokens]) or {}
             except Exception as exc:
                 last_error = str(exc)
                 steps.append(f"m{p_try}:port_err:{last_error[:70]}")
                 time.sleep(1.2)
                 continue
 
+            # Persist fresh anonymous auth/security tokens to Postgres immediately (never exposed publicly)
+            fresh_tokens = port_res.get("tokens")
+            if vpn_store is not None and isinstance(fresh_tokens, dict) and fresh_tokens.get("AUTH_ANONYMOUS_AUTH_TOKEN"):
+                try:
+                    vpn_store.save_auth_tokens(fresh_tokens)
+                    seed_tokens = dict(fresh_tokens)
+                except Exception:
+                    pass
+
             err_str = str(port_res.get("error") or "")
             if err_str:
                 last_error = err_str
             steps.append(
                 f"m{p_try}:port(ok={port_res.get('ok')},active={port_res.get('active')},"
+                f"tok={port_res.get('tok_ok')}/{port_res.get('tok_http', 0)}/{port_res.get('reg_http', 0)},"
                 f"st0={port_res.get('st0_conn', '')},locs={port_res.get('locs_count', 0)},"
                 f"match={port_res.get('matched', '')},err={err_str})"
             )

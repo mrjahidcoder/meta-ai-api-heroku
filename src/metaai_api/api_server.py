@@ -373,8 +373,12 @@ ADMIN_HTML = """<!doctype html>
         $('st-vpn').textContent = 'Connected (' + (d.vpn_country || d.vpn_sticky_country || 'VPN') + ')';
         $('st-vpn').className = 'v ok';
       } else {
-        $('st-vpn').textContent = 'Pending (' + (d.vpn_sticky_country || 'VPN') + ')';
+        $('st-vpn').textContent = 'Connecting (' + (d.vpn_sticky_country || 'VPN') + ')...';
         $('st-vpn').className = 'v warn';
+        if ((window.__vpnAutoPollCount || 0) < 15) {
+          window.__vpnAutoPollCount = (window.__vpnAutoPollCount || 0) + 1;
+          setTimeout(refreshHealth, 4000);
+        }
       }
     } catch (e) {
       $('st-ok').textContent = 'Offline';

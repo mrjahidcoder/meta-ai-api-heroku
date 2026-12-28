@@ -362,6 +362,7 @@ class PlaywrightBackend:
         vpn_config: Optional[Dict[str, Any]] = None,
         vpn_extension_dir: Optional[str] = None,
         vpn_profile_dir: Optional[str] = None,
+        vpn_store: Optional[Any] = None,
     ):
         parsed_map, parsed_records = parse_cookie_records(cookies)
         self.cookies = parsed_map
@@ -376,6 +377,7 @@ class PlaywrightBackend:
         self.vpn_config: Dict[str, Any] = dict(vpn_config or {})
         self.vpn_extension_dir = vpn_extension_dir
         self.vpn_profile_dir = vpn_profile_dir
+        self.vpn_store = vpn_store
         self._playwright = None
         self._browser: Optional[Browser] = None
         self._context: Optional[BrowserContext] = None
@@ -496,6 +498,7 @@ class PlaywrightBackend:
             clear_stale_proxy_prefs(profile_dir)
 
             ext_args = base_args + [
+                f"--user-agent={self.user_agent}",
                 f"--disable-extensions-except={ext_dir}",
                 f"--load-extension={ext_dir}",
             ]
@@ -573,6 +576,7 @@ class PlaywrightBackend:
             ccode,
             ext_id=URBAN_VPN_EXT_ID,
             keep_page=self._page,
+            vpn_store=self.vpn_store,
         )
         self._vpn_status = res
         return res
@@ -681,6 +685,7 @@ class PlaywrightBackend:
                 target_code,
                 ext_id=URBAN_VPN_EXT_ID,
                 keep_page=self._page,
+                vpn_store=self.vpn_store,
             )
             self._vpn_status = vpn_res
 
