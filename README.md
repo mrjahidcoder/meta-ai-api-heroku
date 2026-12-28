@@ -1,4 +1,4 @@
-# Meta AI Chrome noVNC API — Heroku-Ready Browser Server
+# Meta AI Chrome noVNC API — Urban VPN [India]
 
 [![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://dashboard.heroku.com/new?template=https://github.com/mrjahidcoder/meta-ai-api-heroku/tree/headless) - Headless
 
