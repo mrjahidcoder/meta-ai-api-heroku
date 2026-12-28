@@ -70,7 +70,7 @@
     },
     "VPN_COUNTRY": {
       "description": "Optional: leave blank (recommended) to automatically follow whichever country you select in Urban VPN via noVNC; or set a fixed country name/code (e.g. 'India', 'Singapore', 'United Kingdom', 'USA').",
-      "value": "",
+      "value": "India",
       "required": false
     },
     "CHROME_JS_MAX_MB": {
